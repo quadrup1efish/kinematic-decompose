@@ -630,29 +630,35 @@ STRUCTURES = {'cold_disk': (0,), 'warm_disk': (1,), 'disk': (0, 1),
 
 
 def decompose(X, galaxy, model, eoemin_cut, jzojc_cut, predict_method='soft',
-              require_bulge_halo=False):
+              require_bulge_halo=False, store_probabilities=True):
     """Assign the GMM components of ``model`` to kinematic classes.
 
     Classes: 0 cold disk, 1 warm disk, 2 bulge, 3 halo, 4 counter-rotating
-    disk. The labels go to ``galaxy.s['label']`` and the class probabilities to
-    ``galaxy.s['prob']``.
+    disk. The labels go to ``galaxy.s['label']``. When ``store_probabilities``
+    is true, class probabilities are also stored in ``galaxy.s['prob']``.
     """
     dim = model.means_.shape[1]
     Xd = X[:, :dim]
-    # One full-data E-step shared by the labels and the probabilities
-    # (soft_predict + predict_proba used to run one each).
+    need_probabilities = store_probabilities or require_bulge_halo
     _, log_resp = model._estimate_log_prob_resp(Xd)
-    resp = np.exp(log_resp)  # = predict_proba(Xd)
-    prob = resp
 
-    if predict_method == 'soft':
-        rng = np.random.default_rng(42)  # matches soft_predict's fixed seed
-        probs = resp / resp.sum(axis=1, keepdims=True)
-        cum_probs = np.cumsum(probs, axis=1)
-        rand_vals = rng.random(probs.shape[0])
-        labels = (cum_probs >= rand_vals[:, np.newaxis]).argmax(axis=1)
+    if predict_method == 'hard' and not need_probabilities:
+        labels = np.argmax(log_resp, axis=1)
+        del log_resp
+        prob = None
     else:
-        labels = np.argmax(log_resp, axis=1)  # argmax(log_resp) == argmax(weighted log prob)
+        # One full-data E-step shared by the labels and the probabilities
+        # (soft_predict + predict_proba used to run one each).
+        resp = np.exp(log_resp)  # = predict_proba(Xd)
+        prob = resp if need_probabilities else None
+        if predict_method == 'soft':
+            rng = np.random.default_rng(42)  # matches soft_predict's fixed seed
+            probs = resp / resp.sum(axis=1, keepdims=True)
+            cum_probs = np.cumsum(probs, axis=1)
+            rand_vals = rng.random(probs.shape[0])
+            labels = (cum_probs >= rand_vals[:, np.newaxis]).argmax(axis=1)
+        else:
+            labels = np.argmax(log_resp, axis=1)  # argmax(log_resp) == argmax(weighted log prob)
 
     means = model.means_
     # Class of each component, from its (e, eps) centroid.
@@ -670,10 +676,11 @@ def decompose(X, galaxy, model, eoemin_cut, jzojc_cut, predict_method='soft',
             component_class[i] = 3  # halo
 
     galaxy.s['label'] = component_class[labels]
-    new_prob = np.zeros((len(prob), 5), dtype=np.float32)
-    for old_idx, new_idx in enumerate(component_class):
-        new_prob[:, new_idx] += prob[:, old_idx]
-    galaxy.s['prob'] = new_prob
+    if need_probabilities:
+        new_prob = np.zeros((len(prob), 5), dtype=np.float32)
+        for old_idx, new_idx in enumerate(component_class):
+            new_prob[:, new_idx] += prob[:, old_idx]
+        galaxy.s['prob'] = new_prob
 
     bulge_count = np.sum(galaxy.s['label'] == 2)
     halo_count = np.sum(galaxy.s['label'] == 3)

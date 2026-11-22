@@ -1,5 +1,5 @@
 import math
-import warnings
+
 import numpy as np
 from functools import lru_cache
 
@@ -226,35 +226,78 @@ def _rcirc(self):
 _VIRIAL_OVERDENSITY = 200   # Delta_vir used for R_vir (spherical top-hat)
 _TVIR_MEAN_MOLECULAR_WEIGHT = 0.62  # primordial plasma mu (T_vir formula)
 _TFORM_FALLBACK_AGE = 14.0  # Gyr, assigned when tform == 0 (no star formation)
-_SHAPE_MAX_ITER = 100       # inertia-tensor iteration cap
-_SHAPE_CONV_TOL = 1e-2      # ||axes_new - axes|| convergence threshold
+_SHAPE_SPHERE_TOL = 1e-2   # Preserve the legacy snap to unit axes.
 
 def _shape(self):
-    pos  = self['pos']
-    mass = self['mass']
-    rmax = np.inf
-    evec = np.eye(3)   # initial guess for axes orientation
-    axes = np.ones(3)  # and axes ratios; these are updated at each iteration
-    for _ in range(_SHAPE_MAX_ITER):
-        # use particles within the elliptical radius less than the provided value
-        ellpos  = pos.dot(evec) / axes
-        sel     = np.sum(ellpos**2, axis=1) < rmax**2
-        inertia = pos[sel].T.dot(pos[sel] * mass[sel,None])
-        val,vec = np.linalg.eigh(inertia)
-        order   = np.argsort(-val)  # sort axes in decreasing order
-        evec    = vec[:,order]         # updated axes directions
-        axesnew = (val[order] / np.prod(val)**(1./3))**0.5  # updated axes ratios, normalized so that ax*ay*az=1
-        if sum(abs(axesnew-axes))<_SHAPE_CONV_TOL: break
-        axes    = axesnew 
-    else:
-        warnings.warn(
-            f"Shape tensor did not converge within 100 iterations for {self}",
-            RuntimeWarning,
-        )
-    if np.linalg.det(evec)<0: evec *= -1
-    if evec[2,2]<0: evec[:,1:3] *= -1
-    if evec[1,1]<0: evec[:,0:2] *= -1
-    return axes#, filter, evec
+    pos = np.asarray(self['pos'])
+    mass = np.asarray(self['mass'])
+    # For an infinite aperture, rotating the ellipsoid cannot change the
+    # selected finite particles. Form the global second-moment tensor once.
+    with np.errstate(over='ignore', invalid='ignore'):
+        tensor = pos.T @ (pos * mass[:, None])
+        if not np.isfinite(tensor).all():
+            # Match legacy exclusion of nonfinite positions off the fast path.
+            keep = np.isfinite(pos).all(axis=1)
+            if keep.all():
+                return np.full(3, np.nan)
+            pos, mass = pos[keep], mass[keep]
+            tensor = pos.T @ (pos * mass[:, None])
+            if not np.isfinite(tensor).all():
+                return np.full(3, np.nan)
+
+    return _shape_axes(np.linalg.eigvalsh(tensor)[::-1], snap_to_sphere=True)
+
+
+def _shape_axes(val, *, snap_to_sphere=False):
+    val = np.asarray(val, dtype=np.float64)
+    if val[-1] <= 0:
+        return np.full(3, np.nan)  # No finite unit-product axes.
+    log_val = np.log(val)
+    axes = np.exp(0.5 * (log_val - log_val.mean()))
+    if snap_to_sphere and np.abs(axes - 1).sum() < _SHAPE_SPHERE_TOL:
+        return np.ones(3)
+    return axes
+
+
+def _get_shape(self, method='global', *, tol=1e-6, max_iter=100):
+    """Return descending unit-product axes in the snapshot's current frame.
+
+    ``global`` is the same as ``.shape``. ``reduced`` iterates mass weights
+    divided by squared ellipsoidal radius over the full particle set. It
+    starts from a sphere, excludes particles exactly at the origin, and
+    returns NaNs if the tensor is degenerate or fails to converge. ``tol``
+    controls the relative Frobenius change in the ellipsoidal metric.
+    """
+    if method == 'global':
+        return _shape(self)
+    if method != 'reduced':
+        raise ValueError("method must be 'global' or 'reduced'")
+    if not np.isfinite(tol) or tol <= 0 or max_iter < 1:
+        raise ValueError('tol and max_iter must be positive')
+
+    pos = np.asarray(self['pos'], dtype=np.float64)
+    mass = np.asarray(self['mass'], dtype=np.float64)
+    keep = np.isfinite(pos).all(axis=1) & np.any(pos != 0, axis=1)
+    if not keep.all():
+        pos, mass = pos[keep], mass[keep]
+    if len(pos) < 3 or not np.isfinite(mass).all() or np.any(mass < 0):
+        return np.full(3, np.nan)
+
+    # Divide out spherical radius once. Each outer product divided by
+    # ellipsoidal radius squared depends only on the particle's direction.
+    pos = pos / np.hypot(np.hypot(pos[:, 0], pos[:, 1]), pos[:, 2])[:, None]
+    metric = np.eye(3)
+    for _ in range(max_iter):
+        r2 = np.einsum('ij,ij->i', pos @ metric, pos)
+        tensor = pos.T @ (pos * (mass / r2)[:, None])
+        val, vec = np.linalg.eigh(tensor)
+        if val[0] <= 0:
+            break
+        new_metric = (vec * (val[-1] / val)) @ vec.T
+        if np.linalg.norm(new_metric - metric) <= tol * np.linalg.norm(metric):
+            return _shape_axes(val[::-1])
+        metric = new_metric
+    return np.full(3, np.nan)
 
 
 def register():
@@ -298,6 +341,7 @@ def register():
         cls.Mbary= property(_mbary)
         cls.Mass_frac = property(_mass_frac)
         cls.shape = property(_shape)
+        cls.get_shape = _get_shape
 
 register()
 

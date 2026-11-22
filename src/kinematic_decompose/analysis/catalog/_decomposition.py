@@ -2,6 +2,7 @@
 
 import numpy as np
 
+from ...PyTNG.extension import _shape_axes
 from ...mixture import AutoGaussianMixtureModel, preprocessing, util
 from ...pipeline import DEFAULT_GMM_MAX_ITER, DEFAULT_GMM_MIN_ITER, _potential_ecut_fallback
 
@@ -47,11 +48,47 @@ def train_auto_gaussian_mixture_model(galaxy, pot, jzojc_cut=0.5, *, eoemin_dist
     return X, best_model, eoemin_cut, jzojc_cut
 
 
-def save_structure_properties(sim):
-    """从已分解的 sim 中提取各组件属性字典"""
+_SHAPE_LABELS = ('colddisk', 'warmdisk', 'bulge', 'halo', 'counter_rotating_disk')
+
+
+def _grouped_global_shapes(stars):
+    """Reuse the additive second moments of the five exclusive stellar labels."""
+    labels = np.asarray(stars['label'])
+    if not np.issubdtype(labels.dtype, np.integer):
+        return None  # Use the component filters for nonstandard labels.
+    # Unclassified stars contribute to the total, but not to any component.
+    bins = np.where((labels >= 0) & (labels < 5), labels, 5).astype(np.intp, copy=False)
+    pos = np.asarray(stars['pos'], dtype=np.float64)
+    mass = np.asarray(stars['mass'], dtype=np.float64)
+    tensors = np.empty((6, 3, 3))
+    with np.errstate(over='ignore', invalid='ignore'):
+        for a in range(3):
+            weighted = mass * pos[:, a]
+            for b in range(a, 3):
+                tensors[:, a, b] = tensors[:, b, a] = np.bincount(
+                    bins, weights=weighted * pos[:, b], minlength=6)
+        combined = np.array([*tensors[:5], tensors[0] + tensors[1],
+                             tensors[2] + tensors[3], tensors.sum(axis=0)])
+    if not np.isfinite(combined).all():
+        return None  # Preserve the per-component handling of invalid inputs.
+
+    names = (*_SHAPE_LABELS, 'disk', 'spheroid', 'star')
+    return {name: _shape_axes(val[::-1], snap_to_sphere=True)
+            for name, val in zip(names, np.linalg.eigvalsh(combined))}
+
+
+def save_structure_properties(sim, *, include_shape=True, shape_method='global'):
+    """从已分解的 sim 中提取各组件属性字典。
+
+    Shape is an optional, expensive spatial diagnostic. When deferred, a NaN
+    placeholder preserves the output shape without evaluating the lazy property.
+    Set shape_method='reduced' to request iterative ellipsoidal weighting.
+    """
     attrs = ['mass', 'krot', 'beta', 'AM', 'vel_disp',
              'vr_disp', 'vR_disp', 'vz_disp', 'v_circ', 'v_rot',
-             'ke', 'r50', 'R50', 'z50', 't50', 'Mdyn', 'shape']
+             'ke', 'r50', 'R50', 'z50', 't50', 'Mdyn']
+    grouped_shapes = (_grouped_global_shapes(sim.s)
+                      if include_shape and shape_method == 'global' else None)
     comp_map = {c: c for c in
                 ['disk', 'colddisk', 'warmdisk', 'spheroid',
                  'bulge', 'halo', 'counter_rotating_disk']}
@@ -61,6 +98,14 @@ def save_structure_properties(sim):
     for key, attr_name in comp_map.items():
         obj = getattr(sim, attr_name)
         result[key] = {a: getattr(obj, a) for a in attrs}
+        if not include_shape:
+            result[key]['shape'] = np.full(3, np.nan, dtype=np.float32)
+        elif grouped_shapes is not None:
+            result[key]['shape'] = grouped_shapes[key]
+        elif shape_method == 'global':
+            result[key]['shape'] = obj.shape
+        else:
+            result[key]['shape'] = obj.get_shape(shape_method)
         if key != 'star':
             result[key]['Mass_frac'] = obj.Mass_frac
     return result

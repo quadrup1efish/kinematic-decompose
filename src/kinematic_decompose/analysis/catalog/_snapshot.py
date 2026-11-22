@@ -25,6 +25,20 @@ from ._storage import (
 N_DECOMPOSE = 1000
 
 
+def _full_snapshot_particle_fields(track_evolution):
+    star_fields = ['Coordinates', 'Velocities', 'Masses',
+                   'GFM_StellarFormationTime']
+    if track_evolution:
+        star_fields.extend(['ParticleIDs', 'GFM_InitialMass'])
+    return {
+        'star': star_fields,
+        # The potential requires gas positions and masses; gas velocities are
+        # loaded only by the independent s_b diagnostic batch.
+        'gas': ['Coordinates', 'Masses'],
+        'dm': ['Coordinates'],
+    }
+
+
 def _store_inner_cgm(data_grp, base_path, snap, subfind_id, cooling_table_dir, *, overwrite=False):
     """Store the two timescales and their ratio independently of decomposition."""
     if cooling_table_dir is None:
@@ -34,6 +48,7 @@ def _store_inner_cgm(data_grp, base_path, snap, subfind_id, cooling_table_dir, *
     row = ds[idx]
     if ('inner_cgm' in data_grp and not overwrite
             and all(np.isfinite(row[name]) for name in CGM_COLUMNS)):
+        data_grp.attrs['_inner_cgm_status'] = 'complete'
         return
     result = measure_inner_cgm(base_path, snap, subfind_id, cooling_table_dir=cooling_table_dir)
     if 'inner_cgm' in data_grp:
@@ -46,6 +61,9 @@ def _store_inner_cgm(data_grp, base_path, snap, subfind_id, cooling_table_dir, *
     for name, value in zip(CGM_COLUMNS, (result.tcool_Myr, result.tff_Myr, result.ratio)):
         row[name] = value
     ds[idx] = row
+    data_grp.attrs['_inner_cgm_status'] = 'complete'
+    if '_inner_cgm_error' in data_grp.attrs:
+        del data_grp.attrs['_inner_cgm_error']
     data_grp.file.flush()
 
 
@@ -140,12 +158,9 @@ def _full_decompose(h5, data_grp, data_key, snapNum, subfindID,
 
     # ── 加载粒子 ──
     snap = Snapshot(basePath, snapNum)
-    snap.load_particle(ID=subfindID, load_particle_fields={
-        "star": ['Coordinates', 'Velocities', 'Masses',
-                 'ParticleIDs', 'GFM_StellarFormationTime',
-                 'GFM_InitialMass'],
-        "gas": ['Coordinates', 'Velocities', 'Masses'],
-        "dm": ['Coordinates']})
+    snap.load_particle(
+        ID=subfindID,
+        load_particle_fields=_full_snapshot_particle_fields(track_evolution))
     n_parts = len(snap.s['pos'])
     snap.physical_units()
     snap.load_group_catalog(ID=subfindID)
@@ -162,16 +177,14 @@ def _full_decompose(h5, data_grp, data_key, snapNum, subfindID,
                           last_full_decomp_snap=last_full_decomp_snap)
 
     snap.center(cen=snap.group_catalog['SubhaloPos'], with_velocity=False)
-    s_b = measure_streamed_dm_offset(snap.container, basePath, snapNum, subfindID)
     # Preserve the standard stellar bulk frame without requiring a DM velocity array.
     core = snap.s[snap.s['r'] < 2.0]
     if len(core) < 5:
         vcen = snap.group_catalog['SubhaloVel']
     else:
         vcen = (core['vel'].transpose() * core['mass']).sum(axis=1) / core['mass'].sum()
-    for family in (snap.s, snap.g):
-        if len(family):
-            family['vel'][:] -= np.asarray(vcen)
+    if len(snap.s):
+        snap.s['vel'][:] -= np.asarray(vcen)
 
     # ── 分解 ──
     with snap.faceon(align_with='star',
@@ -183,16 +196,21 @@ def _full_decompose(h5, data_grp, data_key, snapNum, subfindID,
         eoemin_distribution = {}
         X, model, galaxy, eoemin_cut, jzojc_cut, pot = decompose_prepared_galaxy(
             galaxy, trainer=lambda prepared, potential: train_auto_gaussian_mixture_model(
-                prepared, potential, eoemin_distribution=eoemin_distribution))
+                prepared, potential, eoemin_distribution=eoemin_distribution),
+            store_probabilities=False)
         structure_dict = save_structure_properties(galaxy)
         gmm_dict = util.decompose_mixture_model(model, eoemin_cut,
                                                 jzojc_cut, -jzojc_cut)
+        del X
     print('  [FULL] Finish training')
 
     # ── 写入 H5 ──
     _clear_snapshot_payload(data_grp)
     data_grp.attrs['_potential_source'] = 'rebuilt_star_gas_dm'
-    data_grp['s_b'] = s_b
+    data_grp['s_b'] = np.nan
+    data_grp.attrs['_s_b_status'] = 'pending'
+    data_grp.attrs['_s_b_method'] = 'SubhaloVel_global_proxy'
+    data_grp.attrs['_shape_status'] = 'computed'
     _write_catalog_velocities(data_grp, basePath, snapNum, subfindID)
     data_grp.attrs['_ecut_method'] = eoemin_distribution.get('ecut_method', 'two_component_skew_t')
     data_grp.attrs['_eoemin_cut'] = float(eoemin_cut)
@@ -225,7 +243,7 @@ def _full_decompose(h5, data_grp, data_key, snapNum, subfindID,
             iord_in, iord_ex, snap_to_idx, snapNum,
             last_full_decomp_snap=last_full_decomp_snap, snapnum_to_age=snapnum_to_age)
     _commit_snapshot(h5, snapNum, subfindID, data_grp, structure_dict)
-    del snap, galaxy, X, model, eoemin_cut, jzojc_cut, structure_dict, gmm_dict, pot
+    del snap, galaxy, model, eoemin_cut, jzojc_cut, structure_dict, gmm_dict, pot
     gc.collect()
     print(f"    {data_key} done")
 
@@ -254,6 +272,9 @@ def _trace_sfh(h5, data_grp, data_key, snapNum, subfindID,
         _clear_snapshot_payload(data_grp)
         dm_info = result[1]
         data_grp['s_b'] = np.nan
+        data_grp.attrs['_s_b_status'] = 'pending'
+        data_grp.attrs['_s_b_method'] = 'SubhaloVel_global_proxy'
+        data_grp.attrs['_shape_status'] = 'not_applicable'
         _write_catalog_velocities(data_grp, basePath, snapNum, subfindID)
         if not isinstance(dm_info, dict):
             raise ValueError('Empty stellar result must include measured DM information')
@@ -269,13 +290,15 @@ def _trace_sfh(h5, data_grp, data_key, snapNum, subfindID,
         return data_grp, True, last_full_decomp_snap
 
     structure_dict_light, sfh_dict, snap = result
-    s_b = _measure_s_b(snap.container)
 
     # 写入
     _clear_snapshot_payload(data_grp)
     write_dict_to_group(data_grp.require_group('sfh'), sfh_dict)
     write_snapshot_data(data_grp, structure_dict_light)
-    data_grp['s_b'] = s_b
+    data_grp['s_b'] = np.nan
+    data_grp.attrs['_s_b_status'] = 'pending'
+    data_grp.attrs['_s_b_method'] = 'SubhaloVel_global_proxy'
+    data_grp.attrs['_shape_status'] = 'not_applicable'
     _write_catalog_velocities(data_grp, basePath, snapNum, subfindID)
 
     data_grp.attrs['_complete'] = False

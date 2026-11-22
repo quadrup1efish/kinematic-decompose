@@ -262,6 +262,26 @@ def test_require_bulge_halo_preserves_soft_probabilities_for_unchanged_labels():
     np.testing.assert_allclose(result.s["prob"][1], [0.8, 0, 0, 0.2, 0])
 
 
+def test_hard_decomposition_can_skip_probability_matrix():
+    class FakeGMM:
+        means_ = np.array([[-0.4, 0.0], [0.0, 0.9]])
+
+        def _estimate_log_prob_resp(self, values):
+            return None, np.log(np.array([[0.9, 0.1], [0.2, 0.8]]))
+
+    galaxy = SimpleNamespace(
+        s={"eoemin": np.array([-0.8, -0.2]), "jzojc": np.zeros(2)}
+    )
+
+    result = pipeline.util.decompose(
+        np.zeros((2, 2)), galaxy, FakeGMM(), eoemin_cut=-0.5,
+        jzojc_cut=0.5, predict_method="hard", store_probabilities=False,
+    )
+
+    np.testing.assert_array_equal(result.s["label"], [3, 0])
+    assert "prob" not in result.s
+
+
 # Azimuthally averaged circular references.
 
 class FourierPotential:

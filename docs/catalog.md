@@ -27,7 +27,11 @@ New snapshot entries also store `/<snap>/<subfind_id>/vmax` and `v200c` in km/s.
 
 On TNG Lab, pass `stellar_assembly_dir=Path(f"/home/tnguser/gsf/output/{run}/stellar_assembly")` (import `Path` from `pathlib`). The library does not assume a server-specific default.
 
-Newly computed snapshots store dimensionless `s_b` at `/<snap>/<subfind_id>/s_b`. Both full and trace modes use the baryon–total velocity offset inside 20 physical kpc, normalized by the circular speed from the total mass enclosed by the stellar `R90`. Undefined values are stored as `NaN`. Existing completed entries are not backfilled on a cache hit, and the summary table schema is unchanged.
+New full decompositions compute global mass-weighted `shape` from grouped stellar second moments and set `_shape_status=computed`. Each `shape` stores three descending unit-product axes, or three `NaN` values when undefined. Lightweight trace snapshots set `_shape_status=not_applicable`. Existing completed entries, including entries previously marked `pending_recompute`, are not backfilled on a cache hit. For standalone measurements on a particle view, use `.get_shape('global')` or `.get_shape('reduced')`; the latter iterates ellipsoidal radius weights and is not the catalog default.
+
+The main pass leaves `s_b` as `NaN` with `_s_b_status=pending`. After the catalog is closed by its sole writer, `run_sb_batch(base_path, h5_path, targets=[(snapNum, subfindID), ...])` independently fills it using the baryon velocity inside 20 physical kpc and catalog `SubhaloVel` as the total-velocity reference. This is an explicitly provisional global-reference proxy: `SubhaloVel` is not aperture-matched. The output stores `_s_b_method=SubhaloVel_global_proxy`; future aperture-specific variants such as `s_b_20kpc` are not currently computed. The batch updates both the per-snapshot scalar and `/catalog`, resumes completed entries, and returns `(computed, skipped, errors)`.
+
+Inner-CGM timescales are also available as an independent pass: `run_inner_cgm_batch(base_path, h5_path, targets=[...])` fills `tcool_Myr`, `tff_Myr`, and `tcool_tff` without rerunning the kinematic decomposition. Omit `targets` to process all `/catalog` rows. Run either batch only when no other process is writing the same HDF5 file.
 
 1. `catalog/catalog.py`: run order, reuse checks and batch entry points. `__init__.py` only exports the public API.
 2. `_snapshot.py`: choose full decomposition or lightweight SFH and connect results to storage.

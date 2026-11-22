@@ -222,7 +222,10 @@ def _clear_snapshot_payload(data_grp):
             del data_grp[name]
     for name in ('potential_ini', '_ecut_method', '_eoemin_cut', '_stellar_mass',
                  '_krot', '_r50', '_n_particles', '_n_dm_particles', '_dm_mass',
-                 '_traceback_snap_count', '_potential_source'):
+                 '_traceback_snap_count', '_potential_source', '_shape_status',
+                 '_s_b_status', '_s_b_method', '_s_b_error',
+                 '_s_b_reference_velocity', '_inner_cgm_status',
+                 '_inner_cgm_error'):
         if name in data_grp.attrs:
             del data_grp.attrs[name]
 

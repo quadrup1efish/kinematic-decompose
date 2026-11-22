@@ -69,6 +69,25 @@ def test_velocity_offset_by_hand():
     assert result['n_particles'] == {'star': 2, 'gas': 1, 'dm': 1}
 
 
+def test_catalog_total_velocity_proxy_does_not_require_dm_velocity():
+    particles = _particles()
+    del particles['dm']['vel']
+    subhalo_velocity = np.array([15.0, -20.0, 7.0])
+
+    expected_baryons = vo.baryonic_velocity_offset(_particles())
+    result = vo.baryonic_velocity_offset(particles, total_velocity=subhalo_velocity)
+
+    expected = np.linalg.norm(expected_baryons['v_baryon'] - subhalo_velocity) / expected_baryons['v_circ']
+    assert result['s_b'] == pytest.approx(expected)
+    np.testing.assert_allclose(result['v_total'], subhalo_velocity)
+    assert result['total_velocity_source'] == 'SubhaloVel'
+
+
+def test_catalog_total_velocity_proxy_requires_finite_three_vector():
+    with pytest.raises(ValueError, match='total_velocity'):
+        vo.baryonic_velocity_offset(_particles(), total_velocity=[1.0, np.nan, 3.0])
+
+
 def test_aperture_mass_reaches_all_particles():
     result = vo.baryonic_velocity_offset(_particles(), circular_mass='aperture')
     total_mass = 9.8e10 + 2e9 + 5e9 + 9.5e11

@@ -19,14 +19,17 @@ from scipy.integrate import quad
 from ...PyTNG import illustris_python as il
 from ..inner_cgm import LOCAL_COOLING_TABLE_DIR
 from ..stellar_assembly import compute_stellar_assembly, read_in_ex_situ
+from ..velocity_offset import measure_subhalovel_velocity_offset
 from ._evolution import SNAPSHOTS, N_SNAPS_TOTAL, init_accumulators, init_evolution_arrays
 from ._snapshot import compute_and_store, _store_inner_cgm
 from ._storage import (
-    TREE_DTYPE, _cached_payload_valid, _check_catalog_schema, _repair_cached_catalogs,
+    TREE_DTYPE, _cached_payload_valid, _catalog_key_index, _check_catalog_schema,
+    _repair_cached_catalogs,
     _set_traceback_complete, write_evolution_data,
 )
 
-__all__ = ['build_catalog', 'run_traceback', 'batch_compute', 'build_tree', 'SNAPSHOTS']
+__all__ = ['build_catalog', 'run_traceback', 'batch_compute', 'build_tree',
+           'run_inner_cgm_batch', 'run_sb_batch', 'SNAPSHOTS']
 
 
 def _snapshot_age_lookup(base_path):
@@ -130,6 +133,28 @@ def _run_traceback(base_path, z0_subID, h5_path, *, snapnum_to_age, overwrite,
 
     with h5py.File(h5_path, 'a', libver='latest') as h5:
         _check_catalog_schema(h5)
+        # The z=0 endpoint is known from the requested target. Check its cached
+        # payload before loading the (potentially remote and slow) SubLink tree.
+        z0_snapNum, z0_progenitorID = 99, int(z0_subID)
+        z0_key = f"{z0_snapNum}/{z0_progenitorID}"
+        z0_grp = h5.get(z0_key)
+
+        cached_complete = (
+            not overwrite and z0_grp is not None
+            and z0_grp.attrs.get('_traceback_complete', False)
+            and _cached_payload_valid(z0_grp)
+            and all(f'evolution/star/{key}' in z0_grp
+                    and z0_grp[f'evolution/star/{key}'].shape == (N_SNAPS_TOTAL,)
+                    for key in ('mass', 'cumsum_sf', 'cumsum_ex_situ',
+                                'formed_mass_fraction_source_snap'))
+            and 'time_14' in h5 and h5['time_14'].shape == (N_SNAPS_TOTAL,)
+        )
+        if cached_complete:
+            _repair_cached_catalogs(h5, z0_snapNum, z0_progenitorID, z0_grp)
+            if cooling_table_dir is None:
+                print(f"  ✓ z0_subID={z0_subID}: trace-back already complete, skipping")
+                return True
+
         try:
             pairs = load_sorted_tree(basePath, z0_subID)
         except (OSError, ValueError, IndexError, KeyError) as error:
@@ -140,27 +165,13 @@ def _run_traceback(base_path, z0_subID, h5_path, *, snapnum_to_age, overwrite,
             return _record_traceback_failure(h5, z0_subID, 'tree',
                                              ValueError('no matching snap 99 endpoint'))
 
-        # ── ★ 检查 z=0 snapshot 是否有 _traceback_complete 标记 ──
-        z0_snapNum, z0_progenitorID = pairs[-1]   # 最后一个 = z=0
-        z0_key = f"{z0_snapNum}/{z0_progenitorID}"
-        z0_grp = h5.get(z0_key)
-
-        if not overwrite and z0_grp is not None \
-                and z0_grp.attrs.get('_traceback_complete', False) \
-                and _cached_payload_valid(z0_grp) \
-                and all(f'evolution/star/{key}' in z0_grp
-                        and z0_grp[f'evolution/star/{key}'].shape == (N_SNAPS_TOTAL,)
-                        for key in ('mass', 'cumsum_sf', 'cumsum_ex_situ',
-                                    'formed_mass_fraction_source_snap')) \
-                and 'time_14' in h5 and h5['time_14'].shape == (N_SNAPS_TOTAL,):
-            _repair_cached_catalogs(h5, z0_snapNum, z0_progenitorID, z0_grp)
-            if cooling_table_dir is not None:
-                for snap, sid in pairs:
-                    try:
-                        _store_inner_cgm(h5[f'{snap}/{sid}'], basePath, snap, sid, cooling_table_dir)
-                    except (KeyError, ValueError) as error:
-                        return _record_traceback_failure(h5, z0_subID, 'CGM', error,
-                                                         snap=snap, subfind_id=sid)
+        if cached_complete:
+            for snap, sid in pairs:
+                try:
+                    _store_inner_cgm(h5[f'{snap}/{sid}'], basePath, snap, sid, cooling_table_dir)
+                except (KeyError, ValueError) as error:
+                    return _record_traceback_failure(h5, z0_subID, 'CGM', error,
+                                                     snap=snap, subfind_id=sid)
             print(f"  ✓ z0_subID={z0_subID}: trace-back already complete, skipping")
             return True
 
@@ -324,3 +335,105 @@ def batch_compute(base_path, targets, h5_path, *, overwrite=False, cooling_table
     print(f"      Skipped:  {n_skipped}")
     print(f"      Errors:   {n_errors}")
     return n_computed, n_skipped, n_errors
+
+
+def _diagnostic_targets(h5, targets):
+    ds = h5['catalog']
+    available = [(int(row['snapNum']), int(row['subfindID'])) for row in ds[:]]
+    if targets is None:
+        return available
+    requested = [(int(snap), int(subfind_id)) for snap, subfind_id in targets]
+    missing = set(requested).difference(available)
+    if missing:
+        raise KeyError(f'Diagnostic targets have no /catalog rows: {sorted(missing)[:5]}')
+    return list(dict.fromkeys(requested))
+
+
+def run_inner_cgm_batch(base_path, h5_path, *, targets=None,
+                        cooling_table_dir=None, overwrite=False):
+    """Fill inner-CGM t_cool/t_ff catalog values independently of decomposition.
+
+    Use as a separate single-writer pass after the core catalog run. Targets are
+    ``(snapNum, subfindID)`` pairs; omitting them processes all summary rows.
+    Returns ``(computed, skipped, errors)``.
+    """
+    cooling_table_dir = LOCAL_COOLING_TABLE_DIR if cooling_table_dir is None else cooling_table_dir
+    computed = skipped = errors = 0
+    with h5py.File(h5_path, 'a', libver='latest') as h5:
+        _check_catalog_schema(h5)
+        pairs = _diagnostic_targets(h5, targets)
+        ds, index = h5['catalog'], _catalog_key_index(h5, h5['catalog'])[1]
+        for snap, subfind_id in pairs:
+            grp = h5.get(f'{snap}/{subfind_id}')
+            if not isinstance(grp, h5py.Group):
+                errors += 1
+                continue
+            if (not overwrite and grp.attrs.get('_inner_cgm_status') == 'complete'
+                    and all(np.isfinite(ds[index[(snap, subfind_id)]][name])
+                            for name in ('tcool_Myr', 'tff_Myr', 'tcool_tff'))):
+                skipped += 1
+                continue
+            try:
+                _store_inner_cgm(grp, str(base_path), snap, subfind_id,
+                                 cooling_table_dir, overwrite=overwrite)
+                if '_inner_cgm_error' in grp.attrs:
+                    del grp.attrs['_inner_cgm_error']
+                computed += 1
+            except Exception as error:
+                grp.attrs['_inner_cgm_status'] = 'failed'
+                grp.attrs['_inner_cgm_error'] = f'{type(error).__name__}: {error}'
+                h5.flush()
+                errors += 1
+    return computed, skipped, errors
+
+
+def run_sb_batch(base_path, h5_path, *, targets=None, overwrite=False):
+    """Fill provisional s_b values using SubhaloVel, independently of kinematics.
+
+    Baryon velocity and the R90 circular-speed denominator use the existing
+    20-kpc aperture convention; ``SubhaloVel`` is a global all-member reference.
+    Returns ``(computed, skipped, errors)``. Run as a separate single-writer pass.
+    """
+    computed = skipped = errors = 0
+    with h5py.File(h5_path, 'a', libver='latest') as h5:
+        _check_catalog_schema(h5)
+        pairs = _diagnostic_targets(h5, targets)
+        ds, index = h5['catalog'], _catalog_key_index(h5, h5['catalog'])[1]
+        for snap, subfind_id in pairs:
+            grp = h5.get(f'{snap}/{subfind_id}')
+            if not isinstance(grp, h5py.Group):
+                errors += 1
+                continue
+            row_index = index[(snap, subfind_id)]
+            if (not overwrite and grp.attrs.get('_s_b_status') in ('complete', 'invalid')
+                    and grp.attrs.get('_s_b_method') == 'SubhaloVel_global_proxy'):
+                skipped += 1
+                continue
+            try:
+                result = measure_subhalovel_velocity_offset(
+                    str(base_path), snap, subfind_id)
+                value = result['s_b']
+                if 's_b' in grp:
+                    dataset = grp['s_b']
+                    if not isinstance(dataset, h5py.Dataset) or dataset.shape != ():
+                        raise ValueError(f'{grp.name}/s_b must be a scalar dataset')
+                    dataset[()] = value
+                else:
+                    grp.create_dataset('s_b', data=value)
+                grp.attrs['_s_b_status'] = 'complete' if result['valid'] else 'invalid'
+                grp.attrs['_s_b_method'] = 'SubhaloVel_global_proxy'
+                if '_s_b_error' in grp.attrs:
+                    del grp.attrs['_s_b_error']
+                if 'v_total' in result:
+                    grp.attrs['_s_b_reference_velocity'] = result['v_total']
+                row = ds[row_index]
+                row['s_b'] = value
+                ds[row_index] = row
+                h5.flush()
+                computed += 1
+            except Exception as error:
+                grp.attrs['_s_b_status'] = 'failed'
+                grp.attrs['_s_b_error'] = f'{type(error).__name__}: {error}'
+                h5.flush()
+                errors += 1
+    return computed, skipped, errors

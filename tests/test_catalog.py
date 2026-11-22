@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 
 from kinematic_decompose.analysis import catalog as public_catalog
-from kinematic_decompose.analysis.catalog import _snapshot, _storage, catalog
+from kinematic_decompose.analysis.catalog import _decomposition, _snapshot, _storage, catalog
 
 
 def test_unsupported_summary_dtype_is_not_modified(tmp_path):
@@ -21,6 +21,74 @@ def test_unsupported_summary_dtype_is_not_modified(tmp_path):
 
 def test_public_import():
     assert public_catalog.build_catalog is catalog.build_catalog
+
+
+def test_full_snapshot_particle_fields_follow_evolution_setting():
+    without_evolution = _snapshot._full_snapshot_particle_fields(track_evolution=False)
+    with_evolution = _snapshot._full_snapshot_particle_fields(track_evolution=True)
+
+    common_star_fields = [
+        'Coordinates', 'Velocities', 'Masses', 'GFM_StellarFormationTime'
+    ]
+    assert without_evolution['star'] == common_star_fields
+    assert with_evolution['star'] == common_star_fields + [
+        'ParticleIDs', 'GFM_InitialMass'
+    ]
+    assert without_evolution['gas'] == ['Coordinates', 'Masses']
+    assert without_evolution['dm'] == ['Coordinates']
+
+
+def test_deferred_shape_property_is_marked_without_evaluation():
+    class Record:
+        def __init__(self):
+            for name in ('mass', 'krot', 'beta', 'AM', 'vel_disp', 'vr_disp',
+                         'vR_disp', 'vz_disp', 'v_circ', 'v_rot', 'ke', 'r50',
+                         'R50', 'z50', 't50', 'Mdyn', 'Mass_frac'):
+                setattr(self, name, 1.0)
+
+        @property
+        def shape(self):
+            pytest.fail('Deferred shape must not be evaluated')
+
+    sim = type('Sim', (), {})()
+    for name in ('s', 'disk', 'colddisk', 'warmdisk', 'spheroid', 'bulge',
+                 'halo', 'counter_rotating_disk'):
+        setattr(sim, name, Record())
+    result = _decomposition.save_structure_properties(sim, include_shape=False)
+    assert result['star']['shape'].shape == (3,)
+    assert np.isnan(result['star']['shape']).all()
+
+
+def test_sb_diagnostic_batch_updates_and_resumes_catalog_row(monkeypatch, tmp_path):
+    path = tmp_path / 'diagnostics.h5'
+    with h5py.File(path, 'w') as h5:
+        ds = h5.create_dataset('catalog', shape=(0,), maxshape=(None,),
+                               dtype=_storage.CATALOG_DTYPE)
+        row = np.zeros(1, dtype=_storage.CATALOG_DTYPE)
+        row['snapNum'], row['subfindID'] = 99, 7
+        row['s_b'] = np.nan
+        ds.resize(1, axis=0)
+        ds[:] = row
+        grp = h5.require_group('99/7')
+        grp.attrs.update(_complete=True, _s_b_status='pending',
+                         _s_b_method='SubhaloVel_global_proxy')
+
+    calls = []
+    monkeypatch.setattr(catalog, 'measure_subhalovel_velocity_offset',
+                        lambda *args, **kwargs: calls.append(args) or {
+                            'valid': True, 's_b': .25,
+                            'v_total': np.array([1., 2., 3.])})
+    assert catalog.run_sb_batch('mock', path, targets=[(99, 7)]) == (1, 0, 0)
+    assert calls == [('mock', 99, 7)]
+    with h5py.File(path, 'r') as h5:
+        assert h5['99/7/s_b'][()] == pytest.approx(.25)
+        assert h5['99/7'].attrs['_s_b_status'] == 'complete'
+        catalog_rows = h5['catalog'][:]
+        assert catalog_rows[0]['s_b'] == pytest.approx(.25)
+
+    monkeypatch.setattr(catalog, 'measure_subhalovel_velocity_offset',
+                        lambda *args, **kwargs: pytest.fail('Completed diagnostic must skip'))
+    assert catalog.run_sb_batch('mock', path, targets=[(99, 7)]) == (0, 1, 0)
 
 
 @pytest.mark.parametrize('radius', [200., 0.])
@@ -97,6 +165,8 @@ def test_traceback_writes_existing_schema(monkeypatch, tmp_path, use_legacy_cach
 
     monkeypatch.setattr(catalog, 'read_in_ex_situ', unexpected_assembly)
     monkeypatch.setattr(catalog, 'compute_stellar_assembly', unexpected_assembly)
+    monkeypatch.setattr(catalog, 'load_sorted_tree',
+                        lambda *args: pytest.fail('A completed trace must not load its tree'))
     assert catalog.run_traceback('mock', 7, path, **options)
     with h5py.File(path) as h5:
         assert h5['catalog'].dtype == _storage.CATALOG_DTYPE

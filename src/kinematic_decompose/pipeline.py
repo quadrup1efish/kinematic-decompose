@@ -62,7 +62,8 @@ def train_auto_gaussian_mixture_model(galaxy, pot, jzojc_cut=0.5):
     best_model = scaler.inverse_transform_GMM(auto_gmm.best_model)
     return X, best_model, eoemin_cut, jzojc_cut
   
-def decompose_prepared_galaxy(galaxy, *, potential=None, trainer=None):
+def decompose_prepared_galaxy(galaxy, *, potential=None, trainer=None,
+                              store_probabilities=True):
     """Decompose a centered, face-on galaxy without plotting or writing files.
 
     A custom trainer receives (galaxy, potential) and returns features, model,
@@ -74,7 +75,9 @@ def decompose_prepared_galaxy(galaxy, *, potential=None, trainer=None):
     if trainer is None:
         trainer = train_auto_gaussian_mixture_model
     X, model, eoemin_cut, jzojc_cut = trainer(galaxy, potential)
-    galaxy = util.decompose(X, galaxy, model, eoemin_cut, jzojc_cut, predict_method='hard')
+    galaxy = util.decompose(
+        X, galaxy, model, eoemin_cut, jzojc_cut, predict_method='hard',
+        store_probabilities=store_probabilities)
     return X, model, galaxy, eoemin_cut, jzojc_cut, potential
 
 
