@@ -21,7 +21,7 @@ from ..inner_cgm import LOCAL_COOLING_TABLE_DIR
 from ..stellar_assembly import compute_stellar_assembly, read_in_ex_situ
 from ..velocity_offset import measure_subhalovel_velocity_offset
 from ._evolution import SNAPSHOTS, N_SNAPS_TOTAL, init_accumulators, init_evolution_arrays
-from ._snapshot import compute_and_store, _store_inner_cgm
+from ._snapshot import compute_and_store, _inner_cgm_cache_current, _store_inner_cgm
 from ._storage import (
     TREE_DTYPE, _cached_payload_valid, _catalog_key_index, _check_catalog_schema,
     _repair_cached_catalogs,
@@ -362,15 +362,16 @@ def run_inner_cgm_batch(base_path, h5_path, *, targets=None,
     with h5py.File(h5_path, 'a', libver='latest') as h5:
         _check_catalog_schema(h5)
         pairs = _diagnostic_targets(h5, targets)
-        ds, index = h5['catalog'], _catalog_key_index(h5, h5['catalog'])[1]
+        ds = h5['catalog']
+        assert isinstance(ds, h5py.Dataset)
+        index = _catalog_key_index(h5, ds)[1]
         for snap, subfind_id in pairs:
             grp = h5.get(f'{snap}/{subfind_id}')
             if not isinstance(grp, h5py.Group):
                 errors += 1
                 continue
             if (not overwrite and grp.attrs.get('_inner_cgm_status') == 'complete'
-                    and all(np.isfinite(ds[index[(snap, subfind_id)]][name])
-                            for name in ('tcool_Myr', 'tff_Myr', 'tcool_tff'))):
+                    and _inner_cgm_cache_current(grp, ds[index[(snap, subfind_id)]])):
                 skipped += 1
                 continue
             try:

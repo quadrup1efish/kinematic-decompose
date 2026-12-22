@@ -8,7 +8,7 @@ from ...PyTNG.illustris_python import groupcat
 from ...PyTNG.snapshot_loader import Snapshot
 from ...mixture import util
 from ...pipeline import decompose_prepared_galaxy
-from ..inner_cgm import measure_inner_cgm
+from ..inner_cgm import INNER_CGM_GEOMETRY, measure_inner_cgm
 from ..sfh import get_sfr
 from ..sfh_trace import EMPTY_STELLAR_TRACE, compute_sfh_trace
 from ..velocity_offset import G_KPC_KMS2_MSOL, baryonic_velocity_offset, particles_from_container
@@ -39,6 +39,12 @@ def _full_snapshot_particle_fields(track_evolution):
     }
 
 
+def _inner_cgm_cache_current(data_grp, row):
+    grp = data_grp.get('inner_cgm')
+    return (grp is not None and grp.attrs.get('geometry') == INNER_CGM_GEOMETRY
+            and all(np.isfinite(row[name]) for name in CGM_COLUMNS))
+
+
 def _store_inner_cgm(data_grp, base_path, snap, subfind_id, cooling_table_dir, *, overwrite=False):
     """Store the two timescales and their ratio independently of decomposition."""
     if cooling_table_dir is None:
@@ -46,16 +52,23 @@ def _store_inner_cgm(data_grp, base_path, snap, subfind_id, cooling_table_dir, *
     ds = data_grp.file['catalog']
     idx = _catalog_key_index(data_grp.file, ds)[1][snap, subfind_id]
     row = ds[idx]
-    if ('inner_cgm' in data_grp and not overwrite
-            and all(np.isfinite(row[name]) for name in CGM_COLUMNS)):
+    current = _inner_cgm_cache_current(data_grp, row)
+    if current and not overwrite:
         data_grp.attrs['_inner_cgm_status'] = 'complete'
         return
+    if not current and any(np.isfinite(row[name]) for name in CGM_COLUMNS):
+        # Do not publish old-geometry times under the current diagnostic if the
+        # targeted refresh fails (e.g. no gas at the new radius).
+        for name in CGM_COLUMNS:
+            row[name] = np.nan
+        ds[idx] = row
+        data_grp.attrs['_inner_cgm_status'] = 'pending'
     result = measure_inner_cgm(base_path, snap, subfind_id, cooling_table_dir=cooling_table_dir)
     if 'inner_cgm' in data_grp:
         del data_grp['inner_cgm']
     grp = data_grp.create_group('inner_cgm')
-    grp.attrs.update(selection='subhalo_members', geometry='host_GroupPos_R200c',
-                     radius_fraction=0.1, density_capped=result.density_capped,
+    grp.attrs.update(selection='subhalo_members', geometry=INNER_CGM_GEOMETRY,
+                     radius_fraction=0.1, rvir_pkpc=result.rvir_pkpc, density_capped=result.density_capped,
                      enclosed_mass_fraction=result.enclosed_mass_fraction,
                      is_central=result.is_central)
     for name, value in zip(CGM_COLUMNS, (result.tcool_Myr, result.tff_Myr, result.ratio)):

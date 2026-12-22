@@ -29,12 +29,52 @@ def test_catalog_backfills_inner_cgm_without_redecomposition(tmp_path, monkeypat
         assert f['21/78482/existing'][()] == 42
         grp = f['21/78482/inner_cgm']
         assert not list(grp)
+        assert grp.attrs['geometry'] == 'host_GroupPos_TopHat200'
+        assert grp.attrs['rvir_pkpc'] == 37.
         assert set(f) == {'21', 'catalog'}
         assert len(f['catalog']) == 1
         row = f['catalog'][0]
         assert row['tcool_Myr'] == 14.
         assert row['tff_Myr'] == 35.
         assert row['tcool_tff'] == pytest.approx(.4)
+
+
+@pytest.mark.parametrize('fails', [False, True])
+def test_batch_does_not_reuse_crit200_cache(tmp_path, monkeypatch, fails):
+    from kinematic_decompose.analysis.catalog import catalog, _snapshot
+
+    path = tmp_path / 'catalog.h5'
+    target = (21, 78482)
+    with h5py.File(path, 'w') as f:
+        f.create_group('21/78482')['existing'] = 42
+    monkeypatch.setattr(catalog, '_cached_payload_valid', lambda grp: True)
+    monkeypatch.setattr(_snapshot, 'measure_inner_cgm', lambda *a, **k:
+                        inner_cgm.InnerCGM(277, True, 37., .84, 1.4e6, .06, .17, .002, 35., 14.))
+    catalog.build_catalog(tmp_path, path, snapshot_targets=[target], cooling_table_dir=tmp_path)
+    with h5py.File(path, 'r+') as f:
+        f['21/78482/inner_cgm'].attrs['geometry'] = 'host_GroupPos_R200c'
+
+    def measure(*args, **kwargs):
+        if fails:
+            raise ValueError('Invalid shock density or metallicity')
+        return inner_cgm.InnerCGM(277, True, 48., .80, 1.4e6, .03, .10, .002, 40., 32.)
+
+    monkeypatch.setattr(_snapshot, 'measure_inner_cgm', measure)
+    assert catalog.run_inner_cgm_batch(tmp_path, path, targets=[target]) == (
+        (0, 0, 1) if fails else (1, 0, 0))
+    if not fails:
+        assert catalog.run_inner_cgm_batch(tmp_path, path, targets=[target]) == (0, 1, 0)
+    with h5py.File(path, 'r') as f:
+        existing, ds = f['21/78482/existing'], f['catalog']
+        assert isinstance(existing, h5py.Dataset) and isinstance(ds, h5py.Dataset)
+        assert existing[()] == 42
+        row = ds[0]
+        if fails:
+            assert all(np.isnan(row[k]) for k in _snapshot.CGM_COLUMNS)
+            assert f['21/78482'].attrs['_inner_cgm_status'] == 'failed'
+        else:
+            assert row['tcool_tff'] == pytest.approx(.8)
+            assert f['21/78482/inner_cgm'].attrs['rvir_pkpc'] == 48.
 
 
 def test_wiersma_interpolates_redshift_and_metallicity(tmp_path):
@@ -73,7 +113,8 @@ def test_inner_cgm_closed_form(tmp_path, monkeypatch, power, capped):
     path = tmp_path / 'snapshot.hdf5'
     with h5py.File(path, 'w') as f:
         f.create_group('Header').attrs.update(Time=.25, HubbleParam=.5, BoxSize=1000., Redshift=3.)
-    host = dict(GroupPos=center, Group_R_Crit200=100., Group_M_Crit200=1., GroupFirstSub=7)
+    host = dict(GroupPos=center, Group_R_TopHat200=100., Group_M_TopHat200=1.,
+                Group_R_Crit200=75., Group_M_Crit200=.4, GroupFirstSub=7)
     sub = dict(SubhaloGrNr=2, SubhaloLenType=[len(r), 0, 0, 0, len(r), 0])
     monkeypatch.setattr(inner_cgm.il.groupcat, 'loadSingle',
                         lambda *args, **ids: sub if 'subhaloID' in ids else host)
@@ -111,6 +152,7 @@ def test_inner_cgm_closed_form(tmp_path, monkeypatch, power, capped):
     tcool = 1.5 * 2.3 * kT / (min(density(.1), cap) * cooling)
     print(power, 'analytic', tcool / tff, 'numeric', result.ratio)
     assert bool(result.density_capped) is capped
+    assert result.rvir_pkpc == pytest.approx(50.)
     assert result.enclosed_mass_fraction == pytest.approx(1.)
     assert result.temperature_K == pytest.approx(kT / 1.380649e-16, rel=.001)
     assert result.tff_Myr == pytest.approx(tff / 3.15576e13, rel=.001)
