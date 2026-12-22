@@ -169,4 +169,5 @@ def kinematic_decomposition_pipeline(run, snapNum, subID,
         with open(f"{structure_properties_output_path}/structure_properties_{run}_{snapNum}_{subID}.pkl", "wb") as f:
             pickle.dump(structure_properties_output, f)
     result = model, galaxy, eoemin_cut, jzojc_cut
+    print("have a nice day~")
     return (*result, faceon_rotation) if return_rotation else result
