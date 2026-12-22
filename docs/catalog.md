@@ -33,6 +33,8 @@ The main pass leaves `s_b` as `NaN` with `_s_b_status=pending`. After the catalo
 
 Inner-CGM timescales are also available as an independent pass: `run_inner_cgm_batch(base_path, h5_path, targets=[...])` fills `tcool_Myr`, `tff_Myr`, and `tcool_tff` without rerunning the kinematic decomposition. It measures at `0.1 Rvir` using the host's Bryan–Norman `Group_R_TopHat200` / `Group_M_TopHat200`, centered on `GroupPos` and using only the target Subfind members. A targeted refresh does not reuse the old `R200c` cache; if the new measurement fails, the incompatible times are not retained. `v200c` itself is unchanged. Omit `targets` to process all `/catalog` rows. Run either batch only when no other process is writing the same HDF5 file.
 
+The default inner-CGM calculation downloads only the Wiersma HDF5 tables needed for each redshift (one exact match or two neighbors, about 4.52 MiB each). Files come from repository revision `b37cb40e`, are SHA-256 checked, and are reused in `$XDG_CACHE_HOME/kinematic-decompose/wiersma` (default `~/.cache/kinematic-decompose/wiersma`). Ordinary decomposition needs no download. For offline runs, pass `cooling_table_dir` pointing to a separate local table directory with the required redshift coverage.
+
 1. `catalog/catalog.py`: run order, reuse checks and batch entry points. `__init__.py` only exports the public API.
 2. `_snapshot.py`: choose full decomposition or lightweight SFH and connect results to storage.
 3. `_decomposition.py`: skew-t energy cut, GMM, and component properties. Lightweight snapshot measurements use `analysis/sfh_trace.py` instead.

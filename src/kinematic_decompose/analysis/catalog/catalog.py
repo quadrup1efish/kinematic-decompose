@@ -61,7 +61,7 @@ def build_catalog(base_path, h5_path=None, *, z0_targets=(), snapshot_targets=()
     current directory, deriving the run name from the snapshot path.
     Snapshot ages for traceback are derived from the simulation headers.
     Pass stellar_assembly_dir to read trusted legacy assembly pickles.
-    Set compute_inner_cgm=True to use the local cooling tables, or pass an
+    Set compute_inner_cgm=True to cache cooling tables on demand, or pass an
     explicit cooling_table_dir to enable the diagnostic with custom tables.
     """
     if h5_path is None:

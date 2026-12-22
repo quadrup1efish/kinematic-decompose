@@ -8,8 +8,8 @@ import numpy as np
 from scipy.interpolate import RegularGridInterpolator
 
 from ..PyTNG import illustris_python as il
+from ._wiersma import LOCAL_COOLING_TABLE_DIR, SHA256, ensure_table
 
-LOCAL_COOLING_TABLE_DIR = Path(__file__).resolve().parent / 'data' / 'wiersma'
 INNER_CGM_GEOMETRY = 'host_GroupPos_TopHat200'
 
 
@@ -36,9 +36,11 @@ class InnerCGM:
 
 
 def wiersma_cooling(table_dir, temperature, density, metallicity, redshift):
-    """Return net cooling in erg cm^3/s from local Wiersma HDF5 tables."""
+    """Return net cooling in erg cm^3/s. Only the default cache downloads tables."""
     table_dir = LOCAL_COOLING_TABLE_DIR if table_dir is None else Path(table_dir)
-    tables = sorted((float(p.stem[2:]), p) for p in Path(table_dir).glob('z_*.hdf5')
+    managed = table_dir == LOCAL_COOLING_TABLE_DIR
+    paths = (table_dir / name for name in SHA256) if managed else table_dir.glob('z_*.hdf5')
+    tables = sorted((float(p.stem[2:]), p) for p in paths
                     if p.stem[2:].replace('.', '', 1).isdigit())
     zs = np.array([z for z, _ in tables])
     if not len(zs):
@@ -52,6 +54,8 @@ def wiersma_cooling(table_dir, temperature, density, metallicity, redshift):
     helium = 4 * he * (1 - metallicity) / (1 + 4 * he)
     rates = []
     for j in indices:
+        if managed:
+            ensure_table(tables[j][1])
         with h5py.File(tables[j][1], 'r') as f:
             g = f['Metal_free']
             k = np.argmin(abs(g['Helium_mass_fraction_bins'][:] - helium))

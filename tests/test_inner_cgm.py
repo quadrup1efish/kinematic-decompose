@@ -77,6 +77,27 @@ def test_batch_does_not_reuse_crit200_cache(tmp_path, monkeypatch, fails):
             assert f['21/78482/inner_cgm'].attrs['rvir_pkpc'] == 48.
 
 
+def test_wiersma_cache_verifies_before_publication(tmp_path, monkeypatch):
+    from hashlib import sha256
+    from io import BytesIO
+    from kinematic_decompose.analysis import _wiersma, inner_cgm
+
+    path = tmp_path / 'z_0.000.hdf5'
+    monkeypatch.setattr(inner_cgm, 'LOCAL_COOLING_TABLE_DIR', tmp_path)
+    monkeypatch.setitem(_wiersma.SHA256, path.name, sha256(b'table').hexdigest())
+    monkeypatch.setattr(_wiersma, 'urlopen', lambda url, timeout: BytesIO(b'table'))
+    _wiersma.ensure_table(path)
+    assert path.read_bytes() == b'table'
+    monkeypatch.setattr(_wiersma, 'urlopen', lambda url, timeout: BytesIO(b'bad'))
+    _wiersma.ensure_table(path)
+    path.unlink()
+    with pytest.raises(OSError, match='SHA-256'):
+        wiersma_cooling(None, 2e5, .02, .007, 0.)
+    assert not list(tmp_path.iterdir())
+    with pytest.raises(FileNotFoundError):
+        wiersma_cooling(tmp_path / 'offline', 2e5, .02, .007, 0.)
+
+
 def test_wiersma_interpolates_redshift_and_metallicity(tmp_path):
     for z, rate in [(3., 2.), (5., 4.)]:
         with h5py.File(tmp_path / f'z_{z:.3f}.hdf5', 'w') as f:
