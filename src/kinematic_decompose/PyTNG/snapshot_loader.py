@@ -493,6 +493,7 @@ class Snapshot():
 
         if not as_context:
             self.container.rotate(trans)
+            self._original_transform = np.asarray(trans).copy()
             return self.container
 
         @contextmanager

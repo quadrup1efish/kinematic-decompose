@@ -89,7 +89,8 @@ class _RadialGrid:
             # pynbody divides by rxy when deriving cylindrical velocities.
             # Axis particles never enter the velocity statistics.
             with np.errstate(divide='ignore', invalid='ignore'):
-                values = np.array(self.particles[field].in_units('km s^-1'), dtype=float)
+                values = (self.read('vel', 'km s^-1')[:, 2] if component == 'z' else
+                          np.array(self.particles[field].in_units('km s^-1'), dtype=float))
             if not np.isfinite(values[self.radius > 0]).all():
                 raise ValueError(f'{field} must be finite away from the axis')
             self.velocity_fields[component] = values
@@ -168,6 +169,10 @@ class RadialProfile:
         if mask.dtype != bool or mask.shape != self._grid.radius.shape:
             raise ValueError('mask must be a boolean array matching the original particle view')
         return self._view((idx[mask[idx]] for idx in self._rings), self._layer)
+
+    def selected_indices(self):
+        """Return selected indices relative to the original particle view."""
+        return np.concatenate(self._rings)
 
     def exclude_axis(self):
         """Explicitly remove R=0 particles from the sample, including mass."""
