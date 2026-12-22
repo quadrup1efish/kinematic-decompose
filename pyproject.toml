@@ -26,6 +26,7 @@ dependencies = [
 
 [project.optional-dependencies]
 agama-compat = ["agama>=1.0.0"]
+fire = ["gizmo-analysis>=1.1,<1.2"]
 
 [project.scripts]
 kinematic-decompose = "kinematic_decompose:main"

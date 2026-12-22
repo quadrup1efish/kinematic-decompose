@@ -267,6 +267,22 @@ wheels = [
 ]
 
 [[package]]
+name = "gizmo-analysis"
+version = "1.1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "h5py" },
+    { name = "matplotlib" },
+    { name = "numpy" },
+    { name = "scipy" },
+    { name = "utilities-awetzel" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/84/fc/0cdff9ab49f871d1fd17470be7aaef10a2fe5684e1690fce88d8ea68e098/gizmo_analysis-1.1.tar.gz", hash = "sha256:ae430ebb6a48934c578d84078988259918add82e0dce047668ba7c97740da447", size = 172166, upload-time = "2026-09-01T21:25:50.897Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/f4/c6/75929582e46a0794277d294d28e2f417ac209a6eea2b059f07f5cc14118b/gizmo_analysis-1.1-py3-none-any.whl", hash = "sha256:4f1b4f53c974697062f111b53350addd8339626db5cbe89f3436d4dc87397f0a", size = 177836, upload-time = "2026-09-01T21:25:49.508Z" },
+]
+
+[[package]]
 name = "h5py"
 version = "3.16.0"
 source = { registry = "https://pypi.org/simple" }
@@ -377,10 +393,14 @@ dependencies = [
 agama-compat = [
     { name = "agama" },
 ]
+fire = [
+    { name = "gizmo-analysis" },
+]
 
 [package.metadata]
 requires-dist = [
     { name = "agama", marker = "extra == 'agama-compat'", specifier = ">=1.0.0" },
+    { name = "gizmo-analysis", marker = "extra == 'fire'", specifier = ">=1.1,<1.2" },
     { name = "matplotlib", specifier = ">=3.10.8" },
     { name = "numpy", specifier = ">=2.4.4" },
     { name = "pandas", specifier = ">=3.0.2" },
@@ -391,7 +411,7 @@ requires-dist = [
     { name = "scipy", specifier = ">=1.17.1" },
     { name = "setuptools", specifier = ">=82.0.1" },
 ]
-provides-extras = ["agama-compat"]
+provides-extras = ["agama-compat", "fire"]
 
 [[package]]
 name = "kiwisolver"
@@ -1222,4 +1242,19 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/c7/24/5f1b3bdffd70275f6661c76461e25f024d5a38a46f04aaca912426a2b1d3/urllib3-2.6.3.tar.gz", hash = "sha256:1b62b6884944a57dbe321509ab94fd4d3b307075e0c2eae991ac71ee15ad38ed", size = 435556, upload-time = "2026-01-07T16:24:43.925Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/39/08/aaaad47bc4e9dc8c725e68f9d04865dbcb2052843ff09c97b08904852d84/urllib3-2.6.3-py3-none-any.whl", hash = "sha256:bf272323e553dfb2e87d9bfd225ca7b0f467b919d7bbd355436d3fd37cb0acd4", size = 131584, upload-time = "2026-01-07T16:24:42.685Z" },
+]
+
+[[package]]
+name = "utilities-awetzel"
+version = "1.1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "h5py" },
+    { name = "matplotlib" },
+    { name = "numpy" },
+    { name = "scipy" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/f7/64/90b682429066949d23e69e6d5904b6547f7c3afe37b6b4f57396aec0a409/utilities_awetzel-1.1.tar.gz", hash = "sha256:bb4080ef3dc86b303673602dfef29424211db6075df07bf99c962aed14997449", size = 107937, upload-time = "2026-09-01T21:23:44.227Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/1b/03/c43fb130926e8e7730f98a5aa09a1ce9ffed3ad6caa1b221ce6f7d9b3be1/utilities_awetzel-1.1-py3-none-any.whl", hash = "sha256:de9df723b39c254fea6f5455ba219e0396810447ec161cb64fef0ebabfbe5999", size = 112244, upload-time = "2026-09-01T21:23:43.026Z" },
 ]
