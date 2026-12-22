@@ -1,14 +1,18 @@
 import numpy as np
 import matplotlib.pyplot as plt
+from matplotlib.colors import to_rgba
 import pytest
 
 from kinematic_decompose.analysis import stellar_birth
 from kinematic_decompose.analysis.stellar_birth import (
     BirthPotential, compute_birth_circularity_history, compute_birth_distributions,
-    compute_birth_spatial_history, measure_stellar_birth,
+    compute_birth_spatial_history, load_tng_main_branch_merger_times,
+    load_tng_main_branch_merger_tracks, measure_stellar_birth,
 )
+from kinematic_decompose.visualization import stellar_birth as stellar_birth_visualization
 from kinematic_decompose.visualization.stellar_birth import (
     plot_birth_history, plot_birth_spatial_history, visualize_stellar_birth,
+    visualize_tng_stellar_birth_history,
 )
 
 
@@ -251,6 +255,241 @@ def test_tng_adapter_passes_the_matching_progenitor(monkeypatch):
         load_potential=load, max_reference_dt_gyr=.1)
     assert seen == [(4, 39850)]
     np.testing.assert_allclose(birth.circularity, [1.])
+
+
+def test_tng_merger_times_use_stellar_max_past_mass_and_deduplicate_snapshots(monkeypatch):
+    ids = np.arange(100, 109)
+    tree = {
+        'SubhaloID': ids,
+        'SubfindID': np.array([77, 76, 75, 74, 73, 72, 71, 70, 69]),
+        'SnapNum': np.array([4, 3, 2, 1, 3, 2, 3, 2, 3]),
+        'FirstProgenitorID': np.array([101, 102, 103, -1, -1, -1, -1, -1, -1]),
+        'NextProgenitorID': np.array([-1, 104, 105, -1, 108, 107, -1, -1, -1]),
+        'MainLeafProgenitorID': np.array([103, 103, 103, 103, 104, 105, 106, 107, 108]),
+        'SubhaloMassType': np.zeros((9, 6)),
+    }
+    tree['SubhaloMassType'][:, 4] = [30., 20., 15., 10., 2., 1.49, 1., 2., 4.]
+    seen = {}
+
+    def load_tree(base, snap, subfind, **kwargs):
+        seen.update(base=base, snap=snap, subfind=subfind, **kwargs)
+        return tree
+
+    monkeypatch.setattr(stellar_birth.il.sublink, 'loadTree', load_tree)
+    monkeypatch.setattr(stellar_birth.il.groupcat, 'loadHeader',
+                        lambda base, snap: {'Time': {3: .5, 4: .6}[snap]})
+    times = load_tng_main_branch_merger_times(
+        'output', 4, 77, age_gyr=lambda a: 10 * a)
+
+    assert seen['onlyMPB'] is False
+    assert seen['treeName'] == 'SubLink_gal'
+    assert stellar_birth.il.sublink.numMergers(tree, minMassRatio=.1) == 3
+    np.testing.assert_allclose(times, [5., 6.])
+    marked_times, ratios = load_tng_main_branch_merger_times(
+        'output', 4, 77, age_gyr=lambda a: 10 * a, return_mass_ratios=True)
+    np.testing.assert_array_equal(marked_times, times)
+    np.testing.assert_allclose(ratios, [2 / 15, 4 / 20])
+
+
+def test_tng_merger_tracks_follow_satellite_chain_in_physical_pkpc(monkeypatch):
+    tree = {
+        'SubhaloID': np.arange(100, 105),
+        'SubfindID': np.arange(77, 72, -1),
+        'SnapNum': np.array([4, 3, 2, 3, 2]),
+        'FirstProgenitorID': np.array([101, 102, -1, 104, -1]),
+        'NextProgenitorID': np.array([-1, 103, -1, -1, -1]),
+        'MainLeafProgenitorID': np.array([102, 102, 102, 104, 104]),
+        'SubhaloMassType': np.zeros((5, 6)),
+        'SubhaloPos': np.array([[10., 0., 0.], [9., 0., 0.], [8., 0., 0.],
+                                [4., 0., 0.], [97., 0., 0.]]),
+        'SubhaloHalfmassRad': np.array([5., 4., 3., 1.5, 1.]),
+    }
+    tree['SubhaloMassType'][:, 4] = [30., 20., 15., 6., 4.]
+    requested = {}
+
+    def load_tree(*args, **kwargs):
+        requested.update(kwargs)
+        return tree
+
+    monkeypatch.setattr(stellar_birth.il.sublink, 'loadTree', load_tree)
+    monkeypatch.setattr(stellar_birth.il.groupcat, 'loadHeader',
+                        lambda base, snap: {'Time': snap / 10, 'HubbleParam': .5,
+                                            'BoxSize': 100.})
+    tracks = load_tng_main_branch_merger_tracks(
+        'output', 4, 100, age_gyr=lambda a: 10 * a, min_mass_ratio=.2)
+
+    assert len(tracks) == 1
+    assert 'MainLeafProgenitorID' in requested['fields']
+    assert 'SubhaloHalfmassRad' in requested['fields']
+    assert requested['onlyMPB'] is False
+    track = tracks[0]
+    # The satellite is a sibling progenitor of the root's main progenitor,
+    # so its descendant is the seed snapshot itself.
+    assert (track['merge_snap'], track['merge_time_gyr']) == (4, 4.)
+    assert np.isclose(track['mass_ratio'], .3)
+    np.testing.assert_allclose(track['times_gyr'], [2., 3.])
+    # The 97-8 ckpc/h offset wraps to 11 ckpc/h and scales by a/h.
+    np.testing.assert_allclose(track['radius_pkpc'], [4.4, 3.])
+    np.testing.assert_allclose(track['offset_pkpc'], [[-4.4, 0., 0.], [-3., 0., 0.]])
+    np.testing.assert_allclose(track['radius_half_pkpc'], [.4, .9])
+    assert track['size_source'] == 'tree'
+    assert load_tng_main_branch_merger_tracks(
+        'output', 4, 100, age_gyr=lambda a: 10 * a, min_mass_ratio=.5) == []
+
+
+def test_tng_track_sizes_fall_back_to_the_snapshot_group_catalog(monkeypatch):
+    tree = {
+        'SubhaloID': np.arange(100, 105),
+        'SubfindID': np.arange(77, 72, -1),
+        'SnapNum': np.array([4, 3, 2, 3, 2]),
+        'FirstProgenitorID': np.array([101, 102, -1, 104, -1]),
+        'NextProgenitorID': np.array([-1, 103, -1, -1, -1]),
+        'MainLeafProgenitorID': np.array([102, 102, 102, 104, 104]),
+        'SubhaloMassType': np.zeros((5, 6)),
+        'SubhaloPos': np.zeros((5, 3)),
+    }
+    tree['SubhaloMassType'][:, 4] = [30., 20., 15., 6., 4.]
+    seen = []
+    monkeypatch.setattr(stellar_birth.il.sublink, 'loadTree', lambda *a, **k: tree)
+    monkeypatch.setattr(stellar_birth.il.groupcat, 'loadHeader',
+                        lambda base, snap: {'Time': snap / 10, 'HubbleParam': .5,
+                                            'BoxSize': 100.})
+
+    def load_single(base, snap, *, subhaloID):
+        seen.append((snap, subhaloID))
+        return {'SubhaloHalfmassRad': {2: 1., 3: 2.}[snap]}
+
+    monkeypatch.setattr(stellar_birth.il.groupcat, 'loadSingle', load_single)
+    track, = load_tng_main_branch_merger_tracks(
+        'output', 4, 100, age_gyr=lambda a: 10 * a)
+
+    assert track['size_source'] == 'groupcatalog'
+    np.testing.assert_allclose(track['radius_half_pkpc'], [.4, 1.2])
+    assert seen == [(3, 74), (2, 73)]
+
+
+def test_tng_main_branch_history_returns_cosmic_age_and_physical_r200c(monkeypatch):
+    seen = []
+    monkeypatch.setattr(stellar_birth.il.sublink, 'loadTree', lambda *args, **kwargs: {
+        'SnapNum': np.array([4, 2, 3]), 'SubfindID': np.array([77, 75, 76])})
+
+    def load_header(base, snap):
+        return {'Time': snap / 10, 'HubbleParam': .5}
+
+    def load_single(base, snap, *, haloID=-1, subhaloID=-1):
+        if subhaloID >= 0:
+            seen.append(('subhalo', snap, subhaloID))
+            return {'SubhaloGrNr': 9}
+        seen.append(('group', snap, haloID))
+        return {'Group_R_Crit200': snap * 10.}
+
+    monkeypatch.setattr(stellar_birth.il.groupcat, 'loadHeader', load_header)
+    monkeypatch.setattr(stellar_birth.il.groupcat, 'loadSingle', load_single)
+    times, radii = stellar_birth.load_tng_main_branch_history(
+        'output', 4, 77, age_gyr=lambda scale: 10 * scale)
+
+    np.testing.assert_allclose(times, [2., 3., 4.])
+    np.testing.assert_allclose(radii, [8., 18., 32.])
+    assert seen == [('subhalo', 2, 75), ('group', 2, 9),
+                    ('subhalo', 3, 76), ('group', 3, 9),
+                    ('subhalo', 4, 77), ('group', 4, 9)]
+
+
+def test_one_call_tng_visualization_separates_structures_and_passes_mass_ratio(
+        tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from kinematic_decompose import pipeline
+
+    output_root = tmp_path / 'TNG50-1' / 'output'
+    output_root.mkdir(parents=True)
+    monkeypatch.setattr('kinematic_decompose.visualization.stellar_birth.BASEPATH',
+                        str(tmp_path))
+    header = {'HubbleParam': .7, 'Omega0': .3, 'OmegaLambda': .7}
+    monkeypatch.setattr(stellar_birth_visualization.il.groupcat, 'loadHeader',
+                        lambda *args: header)
+
+    stars = {'iord': np.array([11, 12]), 'aform': np.array([.2, .3]),
+             'label': np.array([2, 3]),
+             'pos': np.array([[1., 0., 0.], [0., 1., 0.]])}
+    galaxy = SimpleNamespace(s=stars)
+    pipeline_calls = []
+
+    def fake_pipeline(*args, **kwargs):
+        pipeline_calls.append((args, kwargs))
+        return None, galaxy, None, None, np.eye(3)
+
+    monkeypatch.setattr(pipeline, 'kinematic_decomposition_pipeline', fake_pipeline)
+
+    def fake_birth(base, snap, sub, ids, labels, *, seed_axis, age_gyr):
+        assert (base, snap, sub) == (str(output_root), 4, 77)
+        np.testing.assert_array_equal(ids, [11, 12])
+        np.testing.assert_array_equal(labels, [2, 3])
+        np.testing.assert_array_equal(seed_axis, [0., 0., 1.])
+        return SimpleNamespace(
+            labels=labels, position=np.zeros((2, 3)),
+            time_gyr=np.array([1.2, 1.8]), initial_mass=np.array([1., 2.]))
+
+    monkeypatch.setattr(stellar_birth_visualization, 'analyze_tng_stellar_birth', fake_birth)
+    monkeypatch.setattr(stellar_birth_visualization, 'load_tng_main_branch_history',
+                        lambda *args, **kwargs: (np.array([1., 2.]), np.array([10., 20.])))
+    merger_calls = []
+
+    def fake_mergers(base, snap, sub, *, age_gyr, min_mass_ratio, return_mass_ratios):
+        assert return_mass_ratios
+        merger_calls.append((base, snap, sub, min_mass_ratio))
+        return np.array([1.5]), np.array([.37])
+
+    monkeypatch.setattr(stellar_birth_visualization, 'load_tng_main_branch_merger_times',
+                        fake_mergers)
+    track = {'times_gyr': np.array([1., 1.4]), 'radius_pkpc': np.array([30., 12.]),
+             'offset_pkpc': np.array([[30., 0., 20.], [0., 12., -9.]]),
+             'radius_half_pkpc': np.array([4., 2.]),
+             'merge_time_gyr': 1.5, 'mass_ratio': .37}
+    monkeypatch.setattr(stellar_birth_visualization, 'load_tng_main_branch_merger_tracks',
+                        lambda *args, **kwargs: [track])
+    plot_calls = []
+
+    def render(*args, **kwargs):
+        plot_calls.append(kwargs)
+        return plot_birth_spatial_history(*args, **kwargs)
+
+    monkeypatch.setattr(stellar_birth_visualization, 'plot_birth_spatial_history', render)
+    plot_dir = tmp_path / 'plots'
+    result = visualize_tng_stellar_birth_history(
+        'TNG50-1', 4, 77, mass_ratio=.25, output_dir=plot_dir)
+
+    assert set(result) == {'bulge', 'stellar_halo'}
+    assert len(plot_calls) == 2
+    assert pipeline_calls == [(('TNG50-1', 4, 77), {'return_rotation': True})]
+    assert merger_calls == [(str(output_root), 4, 77, .25)]
+    assert all(np.array_equal(call['merger_times'], [1.5]) for call in plot_calls)
+    assert [call['half_width'] for call in plot_calls] == [6., 45.]
+    assert plot_calls[0]['virial_history'] is None
+    np.testing.assert_array_equal(plot_calls[1]['virial_history'][0], [1., 2.])
+    np.testing.assert_array_equal(plot_calls[1]['virial_history'][1], [10., 20.])
+    assert [item['coverage']['total_mass'] for item in result.values()] == [1., 2.]
+    for item in result.values():
+        label, = item['figure'].axes[0].texts
+        assert (label.get_text(), label.get_rotation(), label.xy) == ('0.37', 90., (.5, .05))
+        points, = [c for c in item['figure'].axes[0].collections
+                   if c.get_offsets().shape == (2, 2)]
+        np.testing.assert_allclose(points.get_offsets(), [[.6, 12.], [1., 30.]])
+        extents = [c for c in item['figure'].axes[0].collections
+                   if hasattr(c, 'get_segments')]
+        segments, = [c.get_segments() for c in extents if len(c.get_segments()) == 2]
+        np.testing.assert_allclose(segments, [[[.6, 10.], [.6, 14.]], [[1., 26.], [1., 34.]]])
+        legend = [text.get_text() for text in item['figure'].axes[0].get_legend().get_texts()]
+        assert r'Satellite $R_{h}$' in legend and 'Satellite' in legend
+        merger_line, = [line for line in item['figure'].axes[0].lines
+                        if line.get_linestyle() == '--']
+        expected_color = to_rgba('#7fd1ff')
+        np.testing.assert_allclose(to_rgba(merger_line.get_color()), expected_color)
+        np.testing.assert_allclose(points.get_edgecolor()[0], expected_color)
+        assert item['satellite_tracks'] == [track]
+        png, pdf = item['paths']
+        assert png.read_bytes().startswith(b'\x89PNG\r\n\x1a\n')
+        assert pdf.read_bytes().startswith(b'%PDF-')
+        stellar_birth_visualization.plt.close(item['figure'])
 
 
 def test_position_only_adapter_does_not_require_velocities(monkeypatch):

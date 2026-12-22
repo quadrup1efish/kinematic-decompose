@@ -9,6 +9,7 @@ import numpy as np
 
 from kinematic_decompose.analysis.stellar_birth import (
     compute_birth_circularity_history, compute_birth_spatial_history,
+    load_tng_main_branch_merger_times,
 )
 from kinematic_decompose.visualization.stellar_birth import plot_birth_history
 
@@ -16,8 +17,13 @@ from kinematic_decompose.visualization.stellar_birth import plot_birth_history
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('cache', type=Path)
-    parser.add_argument('mergers', type=Path)
     parser.add_argument('output', type=Path)
+    parser.add_argument('--base-path', type=Path, required=True,
+                        help='TNG run output directory containing SubLink_gal')
+    parser.add_argument('--seed-snap', type=int, required=True)
+    parser.add_argument('--subhalo-id', type=int, required=True)
+    parser.add_argument('--mass-ratio', '--min-merger-ratio', type=float, default=.1,
+                        help='Minimum stellar max-past-mass ratio (default: 1:10)')
     parser.add_argument('--hubble', type=float, required=True, help='Dimensionless h')
     parser.add_argument('--omega-m', type=float, required=True, help='Matter density in flat ΛCDM')
     parser.add_argument('--top-panel', choices=('R', 'jz/jc'), default='R')
@@ -35,6 +41,10 @@ def main():
     def redshift_at_time(age):
         a = (np.sqrt(args.omega_m / omega_lambda) * np.sinh(age / age_factor))**(2 / 3)
         return 1 / a - 1
+
+    def age_gyr(scale_factor):
+        return age_factor * np.arcsinh(
+            np.sqrt(omega_lambda / args.omega_m) * np.asarray(scale_factor)**1.5)
 
     with np.load(args.cache, allow_pickle=False) as cache:
         labels, birth, current, time, mass, rotation, branch, r200 = (
@@ -58,11 +68,14 @@ def main():
         circularity_data = epsilon[rows], status[rows]
     current_time = float(branch[-1])
     edges = np.linspace(0, current_time - branch[0], 7)
-    events = json.loads(args.mergers.read_text())['events']
-    merger_times = [current_time - event['lookback_gyr'] for event in events]
+    merger_times, merger_ratios = load_tng_main_branch_merger_times(
+        args.base_path, args.seed_snap, args.subhalo_id, age_gyr=age_gyr,
+        min_mass_ratio=args.mass_ratio, return_mass_ratios=True)
     args.output.mkdir(parents=True, exist_ok=True)
     summary = {'lookback_edges_gyr': edges.tolist(),
-               'redshift_edges': redshift_at_time(current_time - edges).tolist(), 'components': {}}
+               'redshift_edges': redshift_at_time(current_time - edges).tolist(),
+               'merger_times_gyr': merger_times.tolist(),
+               'merger_mass_ratios': merger_ratios.tolist(), 'components': {}}
     suffix = 'circularity_redshift' if circularity_data is not None else 'redshift'
     for name, label, extent, map_bins in (('bulge', 2, 6., 96), ('stellar_halo', 3, 45., 180)):
         member = labels == label
@@ -86,7 +99,8 @@ def main():
             top_panel=args.top_panel,
             circularity_history=circular,
             virial_history=(branch, r200) if label == 3 and circular is None else None,
-            merger_times=merger_times, redshift_at_time=redshift_at_time)
+            merger_times=merger_times, merger_mass_ratios=merger_ratios,
+            redshift_at_time=redshift_at_time)
 
         lookback = current_time - time[member]
         in_window = (lookback >= edges[0]) & (lookback <= edges[-1])

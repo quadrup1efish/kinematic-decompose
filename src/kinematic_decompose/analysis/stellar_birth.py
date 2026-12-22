@@ -12,6 +12,208 @@ BIRTH_FIELDS = ('ParticleIDs', 'GFM_StellarFormationTime', 'BirthPos',
                 'BirthVel', 'GFM_InitialMass')
 
 
+def load_tng_main_branch_merger_times(base_path, seed_snap, subhalo_id, *, age_gyr,
+                                      min_mass_ratio=0.1, tree_name='SubLink_gal',
+                                      return_mass_ratios=False):
+    """Return unique descendant cosmic ages of threshold stellar mergers on the MPB.
+
+    The mass ratio follows ``sublink.numMergers``: compare each progenitor's
+    maximum past stellar mass. Multiple qualifying mergers at one descendant
+    snapshot produce one plotted marker. With ``return_mass_ratios=True``,
+    also return the largest qualifying smaller-to-larger ratio at each age.
+    """
+    if not np.isfinite(min_mass_ratio) or not 0 < min_mass_ratio <= 1:
+        raise ValueError('min_mass_ratio must be finite and in (0, 1]')
+    fields = ['SubhaloID', 'SubfindID', 'SnapNum', 'FirstProgenitorID',
+              'NextProgenitorID', 'MainLeafProgenitorID', 'SubhaloMassType']
+    tree = il.sublink.loadTree(base_path, seed_snap, subhalo_id, fields=fields,
+                               onlyMPB=False, treeName=tree_name)
+    if tree is None or not len(tree.get('SubhaloID', [])):
+        raise ValueError('No SubLink tree for the requested seed')
+    if (int(tree['SnapNum'][0]) != int(seed_snap)
+            or int(tree['SubfindID'][0]) != int(subhalo_id)):
+        raise ValueError('Loaded SubLink tree root does not match the requested subhalo')
+
+    root_id = int(tree['SubhaloID'][0])
+    root_index = 0
+    merger_snaps = {}
+    while True:
+        first_id = int(tree['FirstProgenitorID'][root_index])
+        if first_id == -1:
+            break
+        first_index = first_id - root_id
+        first_mass = il.sublink.maxPastMass(tree, first_index, 'stars')
+        next_id = int(tree['NextProgenitorID'][first_index])
+        while next_id != -1:
+            next_index = next_id - root_id
+            next_mass = il.sublink.maxPastMass(tree, next_index, 'stars')
+            if first_mass > 0 and next_mass > 0:
+                ratio = next_mass / first_mass
+                if min_mass_ratio <= ratio <= 1 / min_mass_ratio:
+                    snap = int(tree['SnapNum'][root_index])
+                    merger_snaps[snap] = max(merger_snaps.get(snap, 0.), min(ratio, 1 / ratio))
+            next_id = int(tree['NextProgenitorID'][next_index])
+        root_index = first_index
+
+    times = []
+    for snap in sorted(merger_snaps):
+        scale_factor = il.groupcat.loadHeader(base_path, snap)['Time']
+        times.append(float(np.asarray(age_gyr(scale_factor))))
+    times = np.asarray(times, dtype=float)
+    if return_mass_ratios:
+        return times, np.asarray([merger_snaps[snap] for snap in sorted(merger_snaps)])
+    return times
+
+
+def load_tng_main_branch_merger_tracks(base_path, seed_snap, subhalo_id, *, age_gyr,
+                                       min_mass_ratio=0.1, tree_name='SubLink_gal'):
+    """Track qualifying satellite progenitors back to their own first snapshot.
+
+    Each returned record holds the satellite's cosmic ages, its separation
+    from the main-branch center and its total (all-particle) half-mass radius
+    at those snapshots, all in physical pkpc (periodic minimum image, scaled
+    by ``a/h``). The mass ratio follows
+    ``sublink.numMergers``: the smaller progenitor's maximum past stellar mass
+    divided by the larger one's. Tracks are ordered by merger time, and each
+    track itself is ordered by increasing cosmic age. A satellite is listed
+    once per qualifying descendant snapshot; its track is the main leaf chain
+    of that progenitor, so it stops where the tree stops.
+    """
+    if not np.isfinite(min_mass_ratio) or not 0 < min_mass_ratio <= 1:
+        raise ValueError('min_mass_ratio must be finite and in (0, 1]')
+    fields = ['SubhaloID', 'SubfindID', 'SnapNum', 'FirstProgenitorID',
+              'NextProgenitorID', 'MainLeafProgenitorID', 'SubhaloMassType',
+              'SubhaloPos', 'SubhaloHalfmassRad']
+    tree = il.sublink.loadTree(base_path, seed_snap, subhalo_id, fields=fields,
+                               onlyMPB=False, treeName=tree_name)
+    if tree is None or not len(tree.get('SubhaloID', [])):
+        raise ValueError('No SubLink tree for the requested seed')
+    if (int(tree['SnapNum'][0]) != int(seed_snap)
+            or int(tree['SubhaloID'][0]) < 0):
+        raise ValueError('Loaded SubLink tree root does not match the requested snapshot')
+
+    ids = np.asarray(tree['SubhaloID'], dtype=np.int64)
+    snaps = np.asarray(tree['SnapNum'], dtype=int)
+    first = np.asarray(tree['FirstProgenitorID'], dtype=np.int64)
+    nxt = np.asarray(tree['NextProgenitorID'], dtype=np.int64)
+    positions = np.asarray(tree['SubhaloPos'], dtype=float)
+    subfind_ids = np.asarray(tree['SubfindID'], dtype=np.int64)
+    half_mass_radii = (np.asarray(tree['SubhaloHalfmassRad'], dtype=float)
+                       if 'SubhaloHalfmassRad' in tree else None)
+    if positions.shape != (len(ids), 3) or not np.isfinite(positions).all():
+        raise ValueError('SubLink tree has no usable SubhaloPos for tracking')
+    if half_mass_radii is not None and (half_mass_radii.shape != (len(ids),)
+                                       or not np.isfinite(half_mass_radii).all()):
+        raise ValueError('SubLink tree has no usable total SubhaloHalfmassRad')
+    group_radii = {}
+
+    def total_half_mass_radius(member, snap):
+        """Total (all-particle) half-mass radius in ckpc/h, from the tree or groupcatalog."""
+        if half_mass_radii is not None:
+            return float(half_mass_radii[member])
+        key = (snap, int(subfind_ids[member]))
+        if key not in group_radii:
+            subhalo = il.groupcat.loadSingle(base_path, int(snap),
+                                             subhaloID=int(subfind_ids[member]))
+            group_radii[key] = float(np.asarray(subhalo['SubhaloHalfmassRad']))
+        return group_radii[key]
+
+    size_source = 'tree' if half_mass_radii is not None else 'groupcatalog'
+    index_of = {int(value): k for k, value in enumerate(ids)}
+    headers = {}
+
+    def header(snap):
+        if snap not in headers:
+            headers[snap] = il.groupcat.loadHeader(base_path, int(snap))
+        return headers[snap]
+
+    main = [0]
+    while True:
+        nxt_id = int(first[main[-1]])
+        if nxt_id == -1:
+            break
+        main.append(index_of[nxt_id])
+    center_at_snap = {int(snaps[k]): positions[k] for k in main}
+    box = float(np.asarray(header(int(seed_snap))['BoxSize']))
+
+    def chain(start):
+        path = [start]
+        while True:
+            nxt_id = int(first[path[-1]])
+            if nxt_id == -1:
+                return path
+            path.append(index_of[nxt_id])
+
+    tracks = []
+    for k in main:
+        if int(first[k]) == -1:
+            continue
+        first_index = index_of[int(first[k])]
+        first_mass = il.sublink.maxPastMass(tree, first_index, 'stars')
+        if not first_mass > 0:
+            continue
+        next_id = int(nxt[first_index])
+        while next_id != -1:
+            j = index_of[next_id]
+            mass = il.sublink.maxPastMass(tree, j, 'stars')
+            if mass > 0 and min(mass / first_mass, first_mass / mass) >= min_mass_ratio:
+                times, radii, sizes, offsets = [], [], [], []
+                for member in chain(j):
+                    snap = int(snaps[member])
+                    if snap not in center_at_snap:
+                        continue
+                    delta = positions[member] - center_at_snap[snap]
+                    delta = delta - box * np.round(delta / box)
+                    scale = float(np.asarray(header(snap)['Time']))
+                    times.append(float(np.asarray(age_gyr(scale))))
+                    physical = delta * scale / float(header(snap)['HubbleParam'])
+                    radii.append(float(np.linalg.norm(physical)))
+                    sizes.append(total_half_mass_radius(member, snap)
+                                 * scale / float(header(snap)['HubbleParam']))
+                    offsets.append(physical)
+                order = np.argsort(times)
+                tracks.append({'merge_snap': int(snaps[k]),
+                               'merge_time_gyr': float(np.asarray(age_gyr(
+                                   header(int(snaps[k]))['Time']))),
+                               'mass_ratio': float(min(mass / first_mass,
+                                                       first_mass / mass)),
+                               'times_gyr': np.asarray(times, dtype=float)[order],
+                               'radius_pkpc': np.asarray(radii, dtype=float)[order],
+                               'radius_half_pkpc': np.asarray(sizes, dtype=float)[order],
+                               'offset_pkpc': np.asarray(offsets, dtype=float)[order],
+                               'size_source': size_source})
+            next_id = int(nxt[j])
+    return tracks
+
+
+def load_tng_main_branch_history(base_path, seed_snap, subhalo_id, *, age_gyr,
+                                 tree_name='SubLink_gal'):
+    """Return main-branch cosmic ages and parent-FoF physical R200c in pkpc."""
+    tree = il.sublink.loadTree(base_path, seed_snap, subhalo_id,
+                               fields=['SnapNum', 'SubfindID'], onlyMPB=True,
+                               treeName=tree_name)
+    if tree is None or not len(tree.get('SnapNum', [])):
+        raise ValueError('No SubLink main branch for the requested seed')
+    order = np.argsort(tree['SnapNum'])
+    snaps = np.asarray(tree['SnapNum'])[order]
+    subfind_ids = np.asarray(tree['SubfindID'])[order]
+    if (int(snaps[-1]), int(subfind_ids[-1])) != (int(seed_snap), int(subhalo_id)):
+        raise ValueError('Main branch does not end at the requested seed')
+
+    times, r200c = [], []
+    for snap, subfind_id in zip(snaps, subfind_ids):
+        header = il.groupcat.loadHeader(base_path, int(snap))
+        times.append(float(np.asarray(age_gyr(header['Time']))))
+        subhalo = il.groupcat.loadSingle(base_path, int(snap), subhaloID=int(subfind_id))
+        group_id = int(subhalo['SubhaloGrNr'])
+        if group_id < 0:
+            r200c.append(np.nan)
+            continue
+        group = il.groupcat.loadSingle(base_path, int(snap), haloID=group_id)
+        r200c.append(float(group['Group_R_Crit200']) * header['Time'] / header['HubbleParam'])
+    return np.asarray(times), np.asarray(r200c)
+
+
 def analyze_tng_stellar_birth(base_path, seed_snap, subhalo_id, particle_ids,
                               labels, *, seed_axis, age_gyr, **options):
     """Read a seed subhalo and its main branch without refitting labels.

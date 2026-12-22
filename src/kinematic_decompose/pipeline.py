@@ -86,7 +86,8 @@ def kinematic_decomposition_pipeline(run, snapNum, subID,
                                      image_path=None, 
                                      structure_properties_output_path=None,
                                      mixture_model_output_path=None, *,
-                                     force_rebuild_potential=False):
+                                     force_rebuild_potential=False,
+                                     return_rotation=False):
     """Decompose a galaxy, optionally caching its potential under root/run/snap/ID.ini.
 
     Snapshot directories use three digits (e.g. 099). A None cache root disables
@@ -94,6 +95,9 @@ def kinematic_decomposition_pipeline(run, snapNum, subID,
     snapshot are unknown. Use force_rebuild_potential after changing construction
     settings; this cache intentionally has no sidecar metadata or automatic
     parameter invalidation. Completed exports replace the cache atomically.
+
+    If return_rotation is true, append the box-to-face-on matrix to the
+    usual four return values.
     """
 
     check_basepath()
@@ -139,7 +143,14 @@ def kinematic_decomposition_pipeline(run, snapNum, subID,
     snapshot.load_group_catalog(ID=subID)
     snapshot.GC_physical_units()
     snapshot.center(cen=snapshot.group_catalog['SubhaloPos'])
-    snapshot.faceon(align_with='star', range=[3*snapshot.properties['eps'], 5*snapshot.s.r50], as_context=False)
+    snapshot.faceon(align_with='star',
+                    range=(3 * snapshot.properties['eps'], 5 * snapshot.s.r50),
+                    as_context=False)
+    faceon_rotation = None
+    if return_rotation:
+        if snapshot._original_transform is None:
+            raise RuntimeError('The face-on rotation was not recorded')
+        faceon_rotation = np.asarray(snapshot._original_transform, dtype=float).copy()
     galaxy = snapshot.container
     X, model, galaxy, eoemin_cut, jzojc_cut, _ = decompose_prepared_galaxy(
         galaxy, potential=pot)
@@ -157,4 +168,5 @@ def kinematic_decomposition_pipeline(run, snapNum, subID,
         structure_properties_output = util.save_structure_properties(galaxy)
         with open(f"{structure_properties_output_path}/structure_properties_{run}_{snapNum}_{subID}.pkl", "wb") as f:
             pickle.dump(structure_properties_output, f)
-    return model, galaxy, eoemin_cut, jzojc_cut
+    result = model, galaxy, eoemin_cut, jzojc_cut
+    return (*result, faceon_rotation) if return_rotation else result

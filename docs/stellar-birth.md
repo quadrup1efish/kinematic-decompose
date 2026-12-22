@@ -69,10 +69,51 @@ and birth positions in the same fixed seed orientation. Set `show_box_axes=True`
 to add another projection of the same centered birth positions along the
 simulation-box axes. Neither view is a time-varying birth alignment.
 Pass `virial_history=(cosmic_time, R200c_pkpc)` for the FoF scale and
-`merger_times` for selected SubLink descendant cosmic ages. The same snapshot
-is marked only once, even if multiple progenitors join at that snapshot.
+`merger_times` for selected SubLink descendant cosmic ages. The helper
+`analysis.stellar_birth.load_tng_main_branch_merger_times` reads the full
+`SubLink_gal` tree and selects main-branch mergers with stellar maximum-past-
+mass ratio at least 1:10 by default, using the same ratio convention as
+`sublink.numMergers`. Multiple qualifying progenitors at one descendant snapshot
+produce one marker, labeled with the largest qualifying smaller-to-larger
+stellar mass ratio at that snapshot. A different `min_mass_ratio` may be supplied explicitly.
+
+`load_tng_main_branch_merger_tracks` follows each qualifying satellite
+progenitor back along its own branch and returns its cosmic ages, its
+separation from the main-branch center and its total (all-particle) half-mass
+radius, all in physical pkpc after the periodic minimum image and the `a/h`
+scaling. The record also keeps the offset vector, so the panel can use the
+same cylindrical radius about the disk axis as `R_birth` instead of the 3D
+distance. Pass those records as `satellite_tracks=` to scatter each
+satellite's trajectory on the radial panel; each point carries a dashed bar
+spanning `R ± R_h` as its size coverage, and the vertical merger lines mark
+where the tracks reach the descendant. Each merger event and every satellite
+track that joins at that event share one colour, scaled by the mass ratio, so
+the pair is unambiguous. The radial extent still sets what is visible, so a
+compact bulge panel shows only the final approach.
 Returned masses distinguish the full cohort, the time window and the plotted
 area. The All ages column is not restricted to the time window.
+
+For a run from a seed identifier:
+
+```python
+from kinematic_decompose.visualization.stellar_birth import visualize_tng_stellar_birth_history
+
+figures = visualize_tng_stellar_birth_history(
+    run, snapNum, subID, mass_ratio=0.1, output_dir="birth_history"
+)
+```
+
+It runs the existing kinematic decomposition, reads the stellar birth data and
+SubLink main branch, then returns a separate figure and coverage record for
+each requested structure. The default structures are `bulge` and
+`stellar_halo`; `structures=` also accepts the labels in `mixture.util.STRUCTURES`
+(`cold_disk`, `warm_disk`, `disk`, `bulge`, `halo`, and
+`counter_rotating_disk`). `mass_ratio` is the minimum maximum-past stellar-mass
+ratio for merger markers. Pass `output_dir=` to save each result as PNG and
+PDF; without it, figures are returned for display or further editing. The
+function uses the simulation root configured by `config.BASEPATH`, while
+`run` remains an explicit argument.
+
 The upper map uses the GalaxyPose `SFHPlotConfig` defaults: 420 uniform time
 bins and 90 uniform radial bins, with no smoothing. `time_bins` and
 `radial_bins` override these independently of the projection columns. Pass
@@ -96,7 +137,8 @@ and plotted mass without clipping circularities or renormalizing for missing
 data. The projections still include the full spatial cohort, and merger marks
 are available; do not pass a physical `virial_history` for this axis.
 See `tests/example_stellar_birth_history.py --help` for a six-interval redraw
-from cached positions and merger times.
+from cached positions. This separate workflow does not rerun the decomposition;
+it reads merger times directly from the TNG tree and filters them with `--mass-ratio`.
 
 Coordinate-frame inspiration: GalaxyPose (`GalaxySimAnalytics/GalaxyPose`).
 Field definitions: IllustrisTNG Data Specifications, PartType4 and Subhalos.
