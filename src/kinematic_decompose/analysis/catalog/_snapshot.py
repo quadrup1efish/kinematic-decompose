@@ -13,6 +13,7 @@ from ..sfh import get_sfr
 from ..sfh_trace import EMPTY_STELLAR_TRACE, compute_sfh_trace
 from ..velocity_offset import G_KPC_KMS2_MSOL, baryonic_velocity_offset, particles_from_container
 from ..velocity_offset import measure_streamed_dm_offset
+from ._spheroid import write_distribution
 from ._decomposition import save_structure_properties, train_auto_gaussian_mixture_model
 from ._evolution import _find_prev_snap_in_pairs, _run_evolution_step, assembly_window, trace_sfh_edges
 from ._storage import (
@@ -206,7 +207,7 @@ def _full_decompose(h5, data_grp, data_key, snapNum, subfindID,
         galaxy = snap.container
         print(f"  [POT] Building NEW stars+gas+DM potential: {data_key}", flush=True)
 
-        eoemin_distribution = {}
+        eoemin_distribution = {'snapNum': snapNum}
         X, model, galaxy, eoemin_cut, jzojc_cut, pot = decompose_prepared_galaxy(
             galaxy, trainer=lambda prepared, potential: train_auto_gaussian_mixture_model(
                 prepared, potential, eoemin_distribution=eoemin_distribution),
@@ -229,11 +230,7 @@ def _full_decompose(h5, data_grp, data_key, snapNum, subfindID,
     data_grp.attrs['_eoemin_cut'] = float(eoemin_cut)
     write_snapshot_data(data_grp, structure_dict)
     write_potential(data_grp, pot)
-    if 'fit_density' in eoemin_distribution:
-        dist = data_grp.create_group('eoemin_distribution')
-        dist['fit_density'] = eoemin_distribution['fit_density']
-        dist.attrs.update(first_center=eoemin_distribution['first_center'],
-                          bin_width=eoemin_distribution['bin_width'])
+    write_distribution(data_grp, eoemin_distribution)
     if gmm_dict:
         write_dict_to_group(data_grp.require_group('gmm'), gmm_dict)
 

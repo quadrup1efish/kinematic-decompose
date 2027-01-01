@@ -2,6 +2,7 @@
 
 import numpy as np
 
+from ._spheroid import spheroid_histogram
 from ...PyTNG.extension import _shape_axes
 from ...mixture import AutoGaussianMixtureModel, preprocessing, util
 from ...pipeline import DEFAULT_GMM_MAX_ITER, DEFAULT_GMM_MIN_ITER, _potential_ecut_fallback
@@ -18,10 +19,14 @@ def train_auto_gaussian_mixture_model(galaxy, pot, jzojc_cut=0.5, *, eoemin_dist
 
     sph &= np.abs(galaxy.s['jzojc'][keep]) <= 0.5
 
+    energies = galaxy.s['eoemin'][keep][sph]
+    if eoemin_distribution is not None:
+        eoemin_distribution.update(spheroid_histogram(energies, eoemin_distribution.get('snapNum')))
     eoemin_cut = util.get_Ecut_skewt(
-        galaxy.s['eoemin'][keep][sph], galaxy.s['mass'][keep][sph],
+        energies, galaxy.s['mass'][keep][sph],
         distribution=eoemin_distribution)
 
+    del energies
     if eoemin_cut is None:
         eoemin_cut = _potential_ecut_fallback(galaxy, pot)
         if eoemin_distribution is not None:
