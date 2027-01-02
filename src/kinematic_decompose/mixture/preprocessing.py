@@ -27,7 +27,11 @@ class RobustScaler():
             return (X - self.center_[columns]) / self.scale_[columns]
     
     def fit_transform(self, X):
-        return self.fit(X).transform(np.asarray(X, dtype=float))
+        scaled = np.array(X, dtype=float, copy=True)
+        self.fit(scaled)
+        scaled -= self.center_
+        scaled /= self.scale_
+        return scaled
     
     def inverse_transform(self, X, columns=None):
         if columns is None:

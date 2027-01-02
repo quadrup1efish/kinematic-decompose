@@ -1,3 +1,4 @@
+#include <cmath>
 /** \file    potential_multipole.h
     \brief   density and potential approximations based on spherical-harmonic expansion
     \author  Eugene Vasiliev
@@ -51,6 +52,31 @@
 #include "smart.h"
 
 namespace potential {
+
+/// Borrowed only during construction. Spherical equal-mass sources need
+/// one radius per particle; all angular information cancels in the monopole.
+class MultipoleSource {
+    const particles::ParticleArray<coord::PosCyl>* full;
+    const std::vector<double>* radii;
+    double commonMass;
+public:
+    MultipoleSource(const particles::ParticleArray<coord::PosCyl>& src):
+        full(&src), radii(NULL), commonMass(0) {}
+    MultipoleSource(const std::vector<double>& r, double mass):
+        full(NULL), radii(&r), commonMass(mass) {}
+    bool radial() const { return radii != NULL; }
+    size_t size() const { return full ? full->size() : radii->size(); }
+    double mass(size_t i) const { return full ? full->mass(i) : commonMass; }
+    coord::PosCyl point(size_t i) const {
+        return full ? full->point(i) : coord::PosCyl((*radii)[i], 0., 0.);
+    }
+    double radius(size_t i) const {
+        if(radii) return (*radii)[i];
+        const coord::PosCyl& p = full->point(i);
+        return std::sqrt(pow_2(p.R) + pow_2(p.z));
+    }
+};
+
 
 
 /** Spherical-harmonic expansion of density with coefficients being spline functions of radius */
@@ -274,7 +300,7 @@ public:
         Unlike the ``smoothing`` argument of the point-particle factory above, these
         radii have units of length and define the physical source density. */
     static shared_ptr<const Multipole> createSoftened(
-        const particles::ParticleArray<coord::PosCyl> &particles,
+        const MultipoleSource &particles,
         const std::vector<double> &softening,
         coord::SymmetryType sym, int lmax, int mmax,
         unsigned int gridSizeR, double rmin = 0., double rmax = 0., bool fixOrder = false);

@@ -372,7 +372,7 @@ def load_cutout(cutout_path: str, *, run: Optional[str] = None,
                 ds = cast(h5py.Dataset, group[ds_name])
                 data = ds[...]
                 if float32 and data.dtype != PARTICLE_DTYPE:
-                    data = data.astype(PARTICLE_DTYPE)
+                    data = data.astype(PARTICLE_DTYPE, copy=False)
 
                 if field_name not in fam:
                     ndim = 1 if data.ndim == 1 else data.shape[1]
@@ -389,10 +389,10 @@ def load_cutout(cutout_path: str, *, run: Optional[str] = None,
         # particle dtype (PARTICLE_DTYPE); KDTree requires pos/mass to
         # share a dtype.
         if "dm" in family_map and loaded_num.get("dm", 0) > 0:
-            dm_mass = np.full(loaded_num["dm"], container.properties["mDM"],
-                              dtype=PARTICLE_DTYPE)
-            container.dm["mass"] = SimArray(
-                dm_mass, units=get_particle_field_unit("Masses"))
+            dm = container.dm
+            value = np.asarray(float(container.properties['mDM']), dtype=PARTICLE_DTYPE)
+            dm['mass'] = SimArray(np.broadcast_to(value, (len(dm),)),
+                                  get_particle_field_unit('Masses'))
 
         # Belt-and-braces: whatever arrays ended up on the container, force
         # them all to the project particle dtype. This is what guarantees

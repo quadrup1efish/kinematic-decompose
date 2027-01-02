@@ -87,8 +87,7 @@ def load_region(basePath, snapNum, center, half_size, fields, shape='box',
                     selected[family] += int(mask.sum())
                     for name in names:
                         if family == 'dm' and name == 'Masses':
-                            values = np.full(mask.sum(), float(props['mDM']),
-                                             dtype=PARTICLE_DTYPE)
+                            continue  # Fill the existing mass array once below.
                         else:
                             values = (pos if name == 'Coordinates' else
                                       group[name][start:stop])[mask]
@@ -125,11 +124,25 @@ def load_region(basePath, snapNum, center, half_size, fields, shape='box',
             continue
         fam = getattr(container, family)
         for name, chunks in arrays.items():
-            values = np.concatenate(chunks)
-            fam[get_particle_field_name(name)] = SimArray(
-                values, get_particle_field_unit(name))
-        if family == 'dm' and 'Masses' not in arrays:
-            fam['mass'] = SimArray(
-                np.full(counts[family], float(props['mDM']), dtype=PARTICLE_DTYPE),
-                get_particle_field_unit('Masses'))
+            if family == 'dm' and name == 'Masses':
+                continue
+            field = get_particle_field_name(name)
+            unit = get_particle_field_unit(name)
+            if field in ('pos', 'vel', 'mass') and field in fam:
+                target = fam[field]
+                offset = 0
+                for chunk in chunks:
+                    target[offset:offset + len(chunk)] = chunk
+                    offset += len(chunk)
+                target.units = unit
+            else:
+                values = chunks[0] if len(chunks) == 1 else np.concatenate(chunks)
+                fam[field] = SimArray(values, unit)
+                del values
+            chunks.clear()
+        if family == 'dm':
+            dm = fam
+            value = np.asarray(float(props['mDM']), dtype=PARTICLE_DTYPE)
+            dm['mass'] = SimArray(np.broadcast_to(value, (len(dm),)),
+                                  get_particle_field_unit('Masses'))
     return container

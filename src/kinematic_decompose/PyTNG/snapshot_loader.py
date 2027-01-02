@@ -46,7 +46,7 @@ from .illustris_python.util import partTypeNum
 from . import extension  # noqa: F401
 from . import derived_array  # noqa: F401
 from . import simdict_getter  # noqa: F401
-from .tng_config import (UnitComvingLength, enforce_dtype, get_eps_mDM,
+from .tng_config import (PARTICLE_DTYPE, UnitComvingLength, enforce_dtype, get_eps_mDM,
                          get_groupcat_field_unit, get_particle_field_name,
                          get_particle_field_unit)
 from .cutout_loader import (find_cutout_file, header_to_properties,
@@ -54,6 +54,27 @@ from .cutout_loader import (find_cutout_file, header_to_properties,
                             parse_cutout_filename)
 from .region_loader import load_region as _load_region
 from .region_io import save_region as _save_region, read_region as _read_region
+
+
+class _BlockRotation(pynbody.transformation.Rotation):
+    """Keep pynbody transformation tracking, bounding the temporary dot product."""
+    def _transform(self, matrix, f=None):
+        sim = self.sim if f is None else f
+        keys = set(sim.keys())
+
+        def rotate_vectors(view, names):
+            for name in names:
+                vec = view[name]
+                if not vec.derived and vec.ndim == 2 and vec.shape[1] == 3:
+                    for start in range(0, len(vec), 262144):
+                        block = vec[start:start + 262144]
+                        # Assign on the original SimArray to avoid nested family views.
+                        vec[start:start + 262144] = np.dot(matrix, block.T).T
+
+        rotate_vectors(sim, keys)
+        for family in sim.families():
+            view = sim[family]
+            rotate_vectors(view, set(view.keys()) - keys)
 
 
 class Snapshot():
@@ -132,6 +153,7 @@ class Snapshot():
                 self.order.append(partType)
         self.new_kwargs['order'] = ','.join(self.order) 
         self.container = new(**self.new_kwargs)
+        enforce_dtype(self.container)
 
         for i in self.properties:
                 if isinstance(self.properties[i], SimArray):
@@ -195,9 +217,10 @@ class Snapshot():
                         family_snap[field_name].units = field_unit
 
         if 'dm' in self.partTypes:
-            self.container.dm['mass'] = SimArray(
-                    np.full(len(self.container.dm), self.container.properties['mDM']),
-                    units=get_particle_field_unit('Masses'))
+            dm = self.container.dm
+            value = np.asarray(float(self.container.properties['mDM']), dtype=PARTICLE_DTYPE)
+            dm['mass'] = SimArray(np.broadcast_to(value, (len(dm),)),
+                                  get_particle_field_unit('Masses'))
 
         # Ensure every particle array shares the project-wide dtype
         # (PARTICLE_DTYPE). pynbody's KDTree (plot.image / SPH quantities)
@@ -437,7 +460,9 @@ class Snapshot():
                     boxsize = boxsize.in_units(positions.units)
                 boxsize = float(np.asarray(boxsize))
                 if np.isfinite(boxsize) and boxsize > 0:
-                    positions -= boxsize * np.rint(positions / boxsize)
+                    for start in range(0, len(positions), 262144):
+                        block = positions[start:start + 262144]
+                        block -= boxsize * np.rint(block / boxsize)
             if with_velocity:
                 if vel_cen is None:
                     cen = self.container.star[filt.Sphere(cen_size)]
@@ -492,17 +517,17 @@ class Snapshot():
             trans = np.eye(3)
 
         if not as_context:
-            self.container.rotate(trans)
+            _BlockRotation(self.container, trans)
             self._original_transform = np.asarray(trans).copy()
             return self.container
 
         @contextmanager
         def _context():
             try:
-                self.container.rotate(trans)
+                _BlockRotation(self.container, trans)
                 yield self.container
             finally:
-                self.container.rotate(trans.T)
+                _BlockRotation(self.container, trans.T)
         return _context()
 
     def sideon(self, range: Tuple[float, float] = (2,30), **kwargs) -> SimSnap:

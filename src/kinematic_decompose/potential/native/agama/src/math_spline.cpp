@@ -3304,7 +3304,12 @@ public:
     Impl(
         const std::vector<double>& knots,
         const std::vector<double>& xvalues,
-        const std::vector<double>& weights);
+        std::vector<double> weights);
+
+    Impl(const std::vector<double>& grid, size_t count, Matrix<double>& normal);
+    void factorize(Matrix<double>& CMatrix);
+    void solveProjected(const std::vector<double>& mtz, double lambda, std::vector<double>& ampl) const;
+    std::vector<double> fitRHS(const std::vector<double>& rhs, double lambda) const;
 
     /** find the amplitudes of basis functions that provide the best fit to the data points `y`
         for the given value of smoothing parameter `lambda`, determined indirectly by EDF.
@@ -3356,12 +3361,12 @@ private:
 };
 
 SplineApprox::Impl::Impl(const std::vector<double> &_knots,
-    const std::vector<double> &_xvalues, const std::vector<double> &_weights)
+    const std::vector<double> &_xvalues, std::vector<double> _weights)
 :
     numKnots(_knots.size()),
     numDataPoints(_xvalues.size()),
     knots(_knots),
-    weights(_weights),
+    weights(std::move(_weights)),
     BMatrix(numDataPoints, numKnots)
 {
     if(numKnots <= 1 || numDataPoints < 4)
@@ -3400,6 +3405,17 @@ SplineApprox::Impl::Impl(const std::vector<double> &_knots,
     // compute the symmetric matrix  C = B^T diag(w) B
     Matrix<double> CMatrix(BMatrix.multiplyByTransposed(weights));
 
+    factorize(CMatrix);
+}
+
+SplineApprox::Impl::Impl(const std::vector<double>& grid, size_t count, Matrix<double>& normal) :
+    numKnots(grid.size()), numDataPoints(count), sumWeights(0), knots(grid), BMatrix(0, numKnots)
+{
+    factorize(normal);
+}
+
+void SplineApprox::Impl::factorize(Matrix<double>& CMatrix)
+{
     // compute the roughness matrix R (integrals over products of second derivatives of basis functions)
     //Matrix<double> RMatrix(computeOverlapMatrix<3,2>(knots));
     Matrix<double> RMatrix(computeOverlapMatrix<3>(knots, /*numBasisFnc*/ numKnots, /*GLORDER*/ 2,
@@ -3539,14 +3555,10 @@ public:
 void SplineApprox::Impl::computeAmplitudes(const FitData &fitData, double lambda,
     std::vector<double> &result, double &RSS, double &EDF) const
 {
-    std::vector<double> tempv(numKnots), ampl(numKnots);
-    for(unsigned int p=0; p<numKnots; p++) {
-        double sv = singValues[p];
-        tempv[p]  = fitData.MTz[p] / (1 + (sv>0 ? sv*lambda : 0));
-    }
-    blas_dgemv(CblasNoTrans, 1, MMatrix, tempv, 0, ampl);
-    // compute the residual sum of squares (note: may be prone to cancellation errors?)
-    tempv = ampl;
+    std::vector<double> ampl(numKnots);
+    solveProjected(fitData.MTz, lambda, ampl);
+    // Only the general fitter requires the residual sum of squares.
+    std::vector<double> tempv = ampl;
     blas_dtrmv(CblasLower, CblasTrans, CblasNonUnit, LMatrix, tempv); // tempv = L^T w
     double wTz = blas_ddot(ampl, fitData.zRHS);
     RSS = fmax(0, fitData.ynorm2 - 2*wTz + blas_dnrm2(tempv)); // should be nonnegative by definition
@@ -3621,8 +3633,8 @@ void SplineApprox::Impl::solveForAmplitudesWithGCV(const std::vector<double> &yv
 //----------- DRIVER CLASS FOR PENALIZED SPLINE APPROXIMATION ------------//
 
 SplineApprox::SplineApprox(const std::vector<double> &grid,
-    const std::vector<double> &xvalues, const std::vector<double> &weights) :
-    impl(new Impl(grid, xvalues, weights)) {}
+    const std::vector<double> &xvalues, std::vector<double> weights) :
+    impl(new Impl(grid, xvalues, std::move(weights))) {}
 
 SplineApprox::~SplineApprox()
 {
@@ -3657,6 +3669,86 @@ std::vector<double> SplineApprox::fit(const std::vector<double>& yvalues,
     if(rms)
         *rms = sqrt(RSS / impl->sumWeights);
     return ampl;
+}
+
+void SplineApprox::Impl::solveProjected(const std::vector<double>& mtz, double lambda,
+    std::vector<double>& ampl) const
+{
+    std::vector<double> tmp(numKnots);
+    for(unsigned int p=0; p<numKnots; p++) {
+        const double sv = singValues[p];
+        tmp[p] = mtz[p] / (1 + (sv>0 ? sv*lambda : 0));
+    }
+    blas_dgemv(CblasNoTrans, 1, MMatrix, tmp, 0, ampl);
+}
+
+std::vector<double> SplineApprox::Impl::fitRHS(const std::vector<double>& rhs, double lambda) const
+{
+    std::vector<double> mtz(numKnots), ampl(numKnots), result(numKnots);
+    blas_dgemv(CblasTrans, 1, MMatrix, rhs, 0, mtz);
+    solveProjected(mtz, lambda, ampl);
+    blas_dgemv(CblasNoTrans, 1, AMatrix, ampl, 0, result);
+    return result;
+}
+
+std::vector<std::vector<double> > SplineApprox::fitBlocks(
+    const std::vector<double>& grid, const std::vector<double>& x,
+    const std::vector<double>& w, double edf, const BlockReader& reader)
+{
+    if(grid.size()<2 || x.size()<4 || w.size()!=x.size())
+        throw std::invalid_argument("SplineApprox block dimensions");
+    checkFiniteAndMonotonic(grid, "splineApprox", "x");
+    const CachedNaturalCubicValues basis(grid);
+    const unsigned int n = grid.size();
+    Matrix<double> normal(n, n, 0.);
+    SampleBlock samples;
+    std::vector<std::vector<double> > rhs;
+    double sum = 0;
+    // Each particle has at most four nonzero basis entries. Build the upper
+    // triangle of B^T W B and every B^T W y together, retaining only one tile.
+    for(size_t start=0; start<x.size(); ) {
+        const size_t count = std::min<size_t>(8192, x.size()-start);
+        reader(start, count, samples);
+        if(start==0) rhs.resize(samples.size());
+        if(rhs.size()!=samples.size())
+            throw std::length_error("Changing spline channel count");
+        std::vector<size_t> active;
+        for(size_t c=0; c<samples.size(); c++) {
+            if(start && samples[c].empty()!=rhs[c].empty())
+                throw std::length_error("Changing active spline channels");
+            if(samples[c].empty()) continue;
+            if(samples[c].size()!=count)
+                throw std::length_error("Invalid spline sample block");
+            if(rhs[c].empty()) rhs[c].resize(n);
+            active.push_back(c);
+        }
+        for(size_t k=0; k<count; k++) {
+            const double weight = w[start+k];
+            if(!(weight>=0)) throw std::invalid_argument("SplineApprox: negative weight");
+            sum += weight;
+            double b[4];
+            const unsigned int col = basis.eval(x[start+k], b);
+            const unsigned int width = std::min(4u, n-col);
+            for(unsigned int u=0; u<width; u++)
+                for(unsigned int v=u; v<width; v++)
+                    normal(col+u,col+v) += weight * b[u] * b[v];
+            for(size_t c: active) {
+                const double value = weight * samples[c][k];
+                for(unsigned int u=0; u<width; u++)
+                    rhs[c][col+u] += value * b[u];
+            }
+        }
+        start += count;
+    }
+    if(sum==0) throw std::invalid_argument("SplineApprox: zero total weight");
+    for(unsigned int j=0; j<n; j++)
+        for(unsigned int i=0; i<j; i++)
+            normal(j,i) = normal(i,j);
+    const Impl fitter(grid, x.size(), normal);
+    const double lambda = fitter.lambdaForEDF(edf);
+    for(auto& channel: rhs)
+        if(!channel.empty()) channel = fitter.fitRHS(channel, lambda);
+    return rhs;
 }
 
 std::vector<double> SplineApprox::fitOversmooth(
@@ -3916,13 +4008,12 @@ SplineLogDensityFitter<N>::SplineLogDensityFitter(
     double dispx = fmax(avgx2 - pow_2(avgx), 0.01 * pow_2(xmax-xmin));
     avgx  = clip(avgx, xmin, xmax);
 
-    // compute the values of all nontrivial basis functions for each point,
-    // multiplied by the point weight, and store them in this matrix
-    SparseMatrixSpecial<N+1> Bmatrix(numData, numAmpl);
+    // Reduce each weighted row immediately. V and W include the fixed last
+    // basis function, whereas the cross-validation matrix only uses numAmpl.
+    Vbasis.assign(numBasisFnc, 0.);
+    Wbasis.assign(numBasisFnc, 0.);
+    BTBmatrix = Matrix<double>(numAmpl, numAmpl, 0.);
     const SplineSampleBasis<N> sampleBasis(grid);
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static)
-#endif
     for(ptrdiff_t p=0; p<numData; p++) {
         double xval = xvalues[p], weight = weights[p] / sumWeights;
         // if the interval is (semi-)finite, samples beyond its boundaries are ignored
@@ -3934,20 +4025,16 @@ SplineLogDensityFitter<N>::SplineLogDensityFitter(
         int ind = sampleBasis.eval(xval, Bspl);
         for(int b=0; b<=N; b++)
             Bspl[b] *= weight;
-        Bmatrix.assignRow(p, ind, Bspl);
-    }
-
-    // prepare the log-likelihoods of each basis fnc and other useful arrays
-    Vbasis.assign(numBasisFnc, 0.);
-    Wbasis.assign(numBasisFnc, 0.);
-    for(ptrdiff_t p=0; p<numData; p++) {
-        unsigned int ind = Bmatrix.indcol[p];
-        for(int b=0; b <= std::min<int>(N, numBasisFnc-ind-1); b++) {
-            double weight = weights[p] / sumWeights;
-            Vbasis.at(ind+b) += Bmatrix.values.at(p*(N+1)+b);
-            Wbasis.at(ind+b) += Bmatrix.values.at(p*(N+1)+b) * weight;
+        for(int b=0; b<=std::min<int>(N, numBasisFnc-ind-1); b++) {
+            Vbasis[ind+b] += Bspl[b];
+            Wbasis[ind+b] += Bspl[b] * weight;
+            for(int c=b; c<=N && ind+c<numAmpl; c++)
+                BTBmatrix(ind+b,ind+c) += Bspl[b] * Bspl[c];
         }
     }
+    for(unsigned int j=0; j<numAmpl; j++)
+        for(unsigned int i=0; i<j; i++)
+            BTBmatrix(j,i) = BTBmatrix(i,j);
 
     // normalize the sum of weights to unity (this is necessary for numerical stability),
     // but remember the log of the original sum of weights that will be added to amplitudes on output
@@ -3981,9 +4068,6 @@ SplineLogDensityFitter<N>::SplineLogDensityFitter(
     // chop off the last basis function whose amplitude is not varied in the fitting procedure
     Vbasis.resize(numAmpl);
     Wbasis.resize(numAmpl);
-
-    // construct the matrix C = B^T B that is used in cross-validation
-    BTBmatrix = Matrix<double>(Bmatrix.multiplyByTransposed());
 
     // assign the initial guess for amplitudes using a Gaussian density distribution
     params.ampl.assign(numBasisFnc, 0);

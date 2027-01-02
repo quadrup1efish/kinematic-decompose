@@ -20,7 +20,11 @@ class AutoGaussianMixtureModel:
 
     def _morphology_class(self, X, jzojc_cut, r_jzojc_cut):
         """Compare centroids with both rotation cuts in the input coordinates."""
-        self.morphology_model = GM(n_components=3, n_init=1, init_params='kmeans', max_iter=100, min_iter=10, tol=1e-4, random_state=self.random_state).fit(X)
+        # At tol=1e-4 the mini-batch drift window can exceed 200 iterations.
+        self.morphology_model = GM(
+            n_components=3, n_init=1, init_params='kmeans',
+            max_iter=500, min_iter=10, tol=1e-4, random_state=self.random_state,
+        ).fit(X)
         # Standardization shifts zero: the lower cut need not equal -upper.
         circularity_means = self.morphology_model.means_[:, 1]
         if np.any((circularity_means > jzojc_cut) | (circularity_means < r_jzojc_cut)):
@@ -45,20 +49,19 @@ class AutoGaussianMixtureModel:
         eoemin_means = model.means_[:, eoemin_index]
 
         spheroid_cond = (jzojc_means < jzojc_cut) & (jzojc_means > r_jzojc_cut)
-        spheroid_labels = np.where(spheroid_cond)[0]
         halo_labels = np.where(spheroid_cond & (eoemin_means > eoemin_cut))[0]
         bulge_labels = np.where(spheroid_cond & (eoemin_means < eoemin_cut))[0]
         
-        disk_labels = np.setdiff1d(np.unique(labels), spheroid_labels)
-        # Apply the same support-count floor to inherited and new components.
         label_counts = np.bincount(labels, minlength=len(old_weights))
-        disk_labels = disk_labels[label_counts[disk_labels] >= MIN_POINTS]
-        spheroid_X = X[np.isin(labels,spheroid_labels)]
+        disk_labels = np.flatnonzero(~spheroid_cond & (label_counts >= MIN_POINTS))
+        spheroid_X = X[spheroid_cond[labels]]
+        del labels
         bulge_X = spheroid_X[spheroid_X[:,eoemin_index]< eoemin_cut]
         halo_X  = spheroid_X[(spheroid_X[:,eoemin_index]>=eoemin_cut) &
                              ((spheroid_X[:,jzojc_index]<=jzojc_cut)) &
                              ((spheroid_X[:,jzojc_index]>=r_jzojc_cut))]
         
+        del spheroid_X
         if disable_zero_rotation == 'all' and scaler is not None:
             halo_X_raw = scaler.inverse_transform(halo_X, columns=[eoemin_index, jzojc_index])
             sph, _ = JEHistogram(halo_X_raw[:, eoemin_index], halo_X_raw[:, jzojc_index])
@@ -213,10 +216,13 @@ class AutoGaussianMixtureModel:
         delta_L = np.nan_to_num(delta_L)
 
         # ---------- 4. threshold ----------
-        delta_L_positive = delta_L[delta_L > 0]
-        q1, q3 = np.percentile(delta_L_positive, [25, 75])
+        # Estimate the fence on the entire signed grid, including zero bins.
+        residual = np.sign(true_count - model_count) * delta_L
+        q1, q3 = np.percentile(residual, [25, 75])
         iqr = q3 - q1
-        mask = delta_L > (q3 + 1.5 * iqr)
+        # Keep the gain calculation and candidate support positive-only.
+        delta_L[true_count <= model_count] = 0.0
+        mask = delta_L > max(q3 + 1.5 * iqr, 0.0)
         labels, _ = label(mask)
 
         # ---------- 5. map data → region ----------
@@ -264,18 +270,11 @@ class AutoGaussianMixtureModel:
         if len(positive_gains) > 0:
             cum_ratio = np.exp(
                 0.5 * (np.cumsum(positive_gains) - np.sum(positive_gains)))
-            n_selected = np.searchsorted(cum_ratio, BF, side='right')
-            n_selected = min(n_selected, len(positive_labels))
-            q1, q3 = np.percentile(positive_gains, [25, 75])
-            iqr = q3 - q1
-            if n_selected==0 and positive_gains[0] > q3 + 1.5 * iqr:
-                n_selected = 1
-            # ensure at least one positive-gain region is selected (single-region case)
-            if n_selected == 0 and len(positive_gains) > 0:
-                n_selected = 1
+            # Include the first candidate reaching BF in the selected prefix.
+            n_selected = np.searchsorted(cum_ratio, BF, side="left") + 1
             selected_labels = positive_labels[:n_selected]
             self._cum_ratio = cum_ratio
-            self._n_components_candidates = np.arange(base_nc, len(cum_ratio)+base_nc, 1)
+            self._n_components_candidates = base_nc + np.arange(1, len(cum_ratio) + 1)
         else:
             selected_labels = np.array([], dtype=int)
             self._cum_ratio = None
@@ -336,21 +335,24 @@ class AutoGaussianMixtureModel:
         disable_zero_rotation: str = 'halo',
         scaler=None,
         use_float32: bool = True,
+        full_refine_steps: int = 0,
         **kwargs,
     ):
         if initial_use is None:
             initial_use = [0, 1]
         if use_float32 and X.dtype == np.float64:
             X = X.astype(np.float32, copy=False)
+        initial_X = X[:, initial_use]
         self.morphology_model = self._morphology_class(
-            X=X[:,initial_use], jzojc_cut=jzojc_cut, r_jzojc_cut=r_jzojc_cut)
-        self.initial_model = self._initialize(X[:,initial_use], self.morphology_model, 
+            X=initial_X, jzojc_cut=jzojc_cut, r_jzojc_cut=r_jzojc_cut)
+        self.initial_model = self._initialize(initial_X, self.morphology_model,
                                               eoemin_cut=eoemin_cut,
                                               jzojc_cut=jzojc_cut,
                                               r_jzojc_cut=r_jzojc_cut,
                                               disable_zero_rotation=disable_zero_rotation,
                                               scaler=scaler)
-        data_to_train = X[:,initial_use] if self.morphology_type == 'spheroid' else X
+        data_to_train = initial_X if self.morphology_type == 'spheroid' else X
+        del initial_X
         self.initial_model, delta_L = self._find_residual_component(data_to_train, model=self.initial_model)
         params = {
             'n_components': self.initial_model.n_components,
@@ -362,7 +364,8 @@ class AutoGaussianMixtureModel:
             'min_iter': 50
         }
         params.update(kwargs)
-        self.best_model = GM(**params).fit(data_to_train, sample_weight=sample_weight)
+        self.best_model = GM(**params).fit(
+            data_to_train, sample_weight=sample_weight, full_refine_steps=full_refine_steps)
 
         return self
     

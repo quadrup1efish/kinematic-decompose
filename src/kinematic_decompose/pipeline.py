@@ -43,7 +43,7 @@ def train_auto_gaussian_mixture_model(galaxy, pot, jzojc_cut=0.5):
         eoemin_cut = _potential_ecut_fallback(galaxy, pot)
 
     scaler = preprocessing.RobustScaler()
-    X_train= scaler.fit_transform(X[keep_particle])
+    X_train = scaler.fit_transform(X[keep_particle]).astype(np.float32, copy=False)
 
     eoemin_cut_train = scaler.transform(eoemin_cut, columns=eoemin_index)
     jzojc_cut_train = scaler.transform(jzojc_cut, columns=jzojc_index)

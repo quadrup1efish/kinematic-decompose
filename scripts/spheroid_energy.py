@@ -77,9 +77,10 @@ def analyze(catalog, out, hist_dir=None):
     out.mkdir(parents=True, exist_ok=True)
     rows, pdfs = [], []
     with h5py.File(catalog, "r") as f:
-        cat = f["catalog_v2"][:]
+        table = "catalog_v2" if "catalog_v2" in f else "catalog"
+        cat = f[table][:]
         if len(np.unique(cat[["snapNum", "subfindID"]])) != len(cat):
-            raise ValueError("duplicate (snapNum, subfindID) in catalog_v2")
+            raise ValueError(f"duplicate (snapNum, subfindID) in {table}")
         for snap in np.unique(cat["snapNum"]):
             path = hist_dir / f"ecut_snap_{snap:03d}.h5" if hist_dir else None
             with (h5py.File(path, "r") if path and path.exists() else nullcontext()) as side:

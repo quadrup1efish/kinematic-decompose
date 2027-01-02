@@ -11,7 +11,7 @@ from matplotlib.colors import LogNorm
 import pytest
 from kinematic_decompose.mixture import GaussianMixture
 from kinematic_decompose.visualization.decomposition import NATURE_STYLE
-from kinematic_decompose.mixture._base import BaseMixture, _drift_upper_bound, _hac_slope_se
+from kinematic_decompose.mixture._base import BaseMixture, _drift_upper_bound, _ols_slope_se
 from kinematic_decompose.mixture import preprocessing, util
 from kinematic_decompose.mixture._auto_gaussian_mixture import (
     AutoGaussianMixtureModel, MIN_POINTS,
@@ -172,6 +172,18 @@ def test_auto_gmm_morphology_uses_thresholds_in_training_coordinates(
             r_jzojc_cut=cuts[2], scaler=scaler, use_float32=dtype == np.float32)
     assert inspected['type'] == expected
     assert inspected['components'] == (3 if expected == 'disk' else 2)
+
+
+def test_morphology_gmm_can_complete_long_drift_window():
+    samples = np.random.RandomState(42).normal(scale=.18, size=(3, 20000, 2))
+    samples += np.array([[-.5, .95], [-.7, .15], [-.3, -.2]])[:, None, :]
+    auto = AutoGaussianMixtureModel(random_state=42)
+    model = auto._morphology_class(samples.reshape(-1, 2), .5, -.5)
+
+    assert auto.morphology_type == 'disk'
+    assert model.tol == 1e-4
+    assert model.converged_
+    assert 100 < model.drift_window_ <= model.n_iter_ <= model.max_iter
 
 
 def test_auto_gmm_initialization_reports_no_supported_components():
@@ -371,7 +383,7 @@ def test_warm_start(monkeypatch):
 def test_implicit_uniform_weights_match_explicit_ones(monkeypatch, use_mini_batch):
     X = np.random.RandomState(7).normal(size=(512, 2))
     options = dict(n_components=2, batch_size=64, init_params='kmeans',
-                   random_state=9, min_iter=40, max_iter=40)
+                   random_state=9, min_iter=40, max_iter=40, tol=0.)
     expected = GaussianMixture(**options)
     expected_labels = expected.fit_predict(X, sample_weight=np.ones(len(X)),
                                            use_mini_batch=use_mini_batch)
@@ -379,9 +391,9 @@ def test_implicit_uniform_weights_match_explicit_ones(monkeypatch, use_mini_batc
     original_e_step = actual._e_step
     observed = []
 
-    def check_e_step(X, sample_weight=None, xp=None):
+    def check_e_step(X, sample_weight=None, xp=None, **kwargs):
         observed.append((len(X), sample_weight is None))
-        return original_e_step(X, sample_weight, xp=xp)
+        return original_e_step(X, sample_weight, xp=xp, **kwargs)
 
     monkeypatch.setattr(actual, '_e_step', check_e_step)
     np.testing.assert_array_equal(actual.fit_predict(X, use_mini_batch=use_mini_batch),
@@ -1265,15 +1277,26 @@ def test_drift_bound_is_a_rate_not_a_budget_projection(slope):
     assert bound == pytest.approx(slope)
 
 
-@pytest.mark.parametrize("mini_batch", [False, True])
-def test_default_min_iter_is_fifty(mini_batch):
-    """The default blocks early stopping before 50 steps in both branches."""
+@pytest.mark.parametrize("auto_fallback", [False, True])
+def test_full_batch_stopping_matches_sklearn(auto_fallback):
+    from sklearn.mixture import GaussianMixture as Reference
+
+    X = _two_gaussians_d(1, n_samples=12000, separation=1.)
+    options = dict(n_components=2, random_state=42, tol=1e-3)
+    reference = Reference(**options).fit(X)
+    model = GaussianMixture(**options, batch_size=4000).fit(X, use_mini_batch=auto_fallback)
+    assert model.n_iter_ == reference.n_iter_ < model.min_iter
+    assert model.stop_reason_ == "lower_bound_tol"
+    assert model.drift_window_ is None and model.drift_bound_ is None
+    np.testing.assert_allclose(model.lower_bounds_, reference.lower_bounds_, atol=1e-10)
+    np.testing.assert_allclose(model.means_, reference.means_, atol=1e-10)
+
+
+def test_default_min_iter_is_fifty():
     X = _two_gaussians_d(1, n_samples=12000, separation=4.)
     model = GaussianMixture(n_components=2, batch_size=1000, random_state=42)
-    assert model.min_iter == 50
-    model.fit(X, use_mini_batch=mini_batch)
-    assert model.converged_
-    assert model.n_iter_ >= 50
+    model.fit(X, use_mini_batch=True)
+    assert model.converged_ and model.n_iter_ >= model.min_iter == 50
 
 
 @pytest.mark.parametrize("mini_batch", [False, True])
@@ -1285,66 +1308,110 @@ def test_drift_stopping_is_independent_of_iteration_budget(mini_batch):
                               min_iter=10, max_iter=budget, tol=1e-3).fit(
                                   X, use_mini_batch=mini_batch)
               for budget in (100, 300)]
-    reason = "drift_noise" if mini_batch else "drift_tol"
+    reason = "drift_tol" if mini_batch else "lower_bound_tol"
     assert all(m.stop_reason_ == reason for m in models)
     assert models[0].n_iter_ == models[1].n_iter_
     np.testing.assert_array_equal(models[0].means_, models[1].means_)
 
 
+@pytest.mark.parametrize("weights", [None, np.ones(4), np.array([1., 3., 4., 2.])])
+def test_batch_drift_window_is_smallest_resolving_tolerance(weights):
+    from kinematic_decompose.mixture._base import _batch_drift_window
+
+    scores = np.array([-3., -1., -2., -5.])
+    w = np.ones(4) if weights is None else weights
+    noise = np.linalg.norm(w * (scores - np.average(scores, weights=w))) / w.sum()
+    for tol in (1e-2, 1e-3, 1e-4):
+        size = _batch_drift_window(scores, weights, tol)
+        assert (size-1)**3 - (size-1) < 432 * (noise / tol)**2 <= size**3 - size
+        assert _batch_drift_window(scores, 3 * w, tol) == size
+    # A cube-root estimate of 4 is insufficient when 4**3 - 4 < target < 4**3.
+    assert _batch_drift_window(np.array([-1., 1.]), None, np.sqrt(216 / 62)) == 5
+    assert _batch_drift_window(np.ones(4), weights, 1e-5) == 3
+    assert _batch_drift_window(scores, weights, 0.) is None
+
+
 @pytest.mark.parametrize("drift,se,should_stop", [
-    (0., 0., True),
-    (1e-4, 0., False),
-    (2.99e-4, 1e-4, True),
-    (3e-4, 1e-4, True),
-    (3.01e-4, 1e-4, False),
+    (0., 0., True), (.25, .125, True), (.25, .25, False), (0., .5, False),
 ])
-def test_mini_batch_stops_at_slope_noise_boundary(monkeypatch, drift, se, should_stop):
-    """The mini-batch branch compares drift with 3SE, not a fixed tolerance."""
+def test_mini_batch_requires_complete_window_and_strict_bound(monkeypatch, drift, se, should_stop):
     from kinematic_decompose.mixture import _base
+    from sklearn.exceptions import ConvergenceWarning
 
-    def controlled_drift(history):
-        if len(history) < _base._DRIFT_MIN_POINTS:
-            return None, None, None
-        return drift + 3 * se, drift, se
-
-    monkeypatch.setattr(_base, "_drift_upper_bound", controlled_drift)
+    monkeypatch.setattr(_base, '_batch_drift_window', lambda *args: 17)
+    monkeypatch.setattr(_base, '_ols_slope_se', lambda values: (drift, se))
     X = _two_gaussians_d(1, n_samples=1200, separation=4.)
     model = GaussianMixture(n_components=2, batch_size=100, random_state=42,
-                            min_iter=10, max_iter=45, tol=0.)
+                            min_iter=10, max_iter=45, tol=1.)
     if should_stop:
-        model.fit(X, use_mini_batch=True)
+        model.fit(X)
     else:
-        from sklearn.exceptions import ConvergenceWarning
         with pytest.warns(ConvergenceWarning):
-            model.fit(X, use_mini_batch=True)
-    assert model.n_iter_ == (40 if should_stop else 45)
+            model.fit(X)
+    assert model.n_iter_ == (17 if should_stop else 45)
     assert model.converged_ == should_stop
-    assert model.stop_reason_ == ("drift_noise" if should_stop else "max_iter")
+    assert model.stop_reason_ == ("drift_tol" if should_stop else "max_iter")
 
 
-def test_mini_batch_noise_stop_does_not_depend_on_tol():
-    """Only batch-noise uncertainty sets the mini-batch stopping threshold."""
+@pytest.mark.parametrize("tol", [0., 1e-8])
+def test_unresolved_window_does_not_claim_convergence(tol):
+    from sklearn.exceptions import ConvergenceWarning
+
     X = _two_gaussians_d(1, n_samples=12000, separation=4.)
-    models = [GaussianMixture(n_components=2, init_params="kmeans",
-                              batch_size=1000, random_state=42,
-                              min_iter=10, max_iter=100, tol=tol).fit(
-                                  X, use_mini_batch=True)
-              for tol in (0., 1e6)]
-    assert all(m.stop_reason_ == "drift_noise" for m in models)
-    assert models[0].n_iter_ == models[1].n_iter_
-    np.testing.assert_array_equal(models[0].means_, models[1].means_)
-    assert models[0].drift_ is not None and models[0].drift_se_ is not None
-    assert models[0].drift_ <= 3 * models[0].drift_se_
+    model = GaussianMixture(n_components=2, batch_size=1000, random_state=42,
+                            min_iter=10, max_iter=60, tol=tol)
+    with pytest.warns(ConvergenceWarning):
+        model.fit(X)
+    assert model.drift_window_ is None if tol == 0 else model.drift_window_ > 60
+    assert model.n_iter_ == 60 and not model.converged_
+    assert model.stop_reason_ == 'max_iter' and model.drift_bound_ is None
 
 
-def test_hac_slope_se_is_calibrated_for_raw_white_noise_traces():
-    """With n=150 and white residuals the HAC error matches the naive one."""
-    rng = np.random.default_rng(2)
-    ratios = []
-    for _ in range(100):
-        y = -2.45 + rng.normal(0, _RAW_SIGMA, 150)
-        _, se_hac, _ = _hac_slope_se(y)
-        t = np.arange(150, dtype=float) - 74.5
-        naive = np.std(np.diff(y)) / np.sqrt(2 * np.dot(t, t)) * np.sqrt(146 / 148)
-        ratios.append(se_hac / naive)
-    assert 0.8 < float(np.median(ratios)) < 1.5
+@pytest.mark.parametrize("size", [3, 40, 182])
+def test_ols_slope_se_matches_scipy(size):
+    from scipy.stats import linregress
+
+    x = np.arange(size)
+    y = -2.45 + 0.0001 * x + np.random.default_rng(2).normal(0, _RAW_SIGMA, size)
+    reference = linregress(x, y)
+    np.testing.assert_allclose(_ols_slope_se(y), (reference.slope, reference.stderr),
+                               rtol=1e-10, atol=1e-14)
+
+
+def test_optional_full_refinement_matches_weighted_warm_start():
+    rng = np.random.default_rng(42)
+    X = rng.normal(size=(800, 3))
+    weights = rng.uniform(.5, 1.5, len(X))
+    params = dict(n_components=2, batch_size=64, random_state=7,
+                  min_iter=50, max_iter=100, warm_start=True)
+    model = GaussianMixture(**params)
+    labels = model.fit_predict(X, sample_weight=weights, full_refine_steps=5)
+    np.testing.assert_array_equal(labels, model.predict(X))
+    reference = GaussianMixture(**params).fit(X, sample_weight=weights)
+    assert reference.refinement_bounds_ == []
+    reference.max_iter = 5
+    reference.tol = 0.  # Match exactly five refinement steps, without early stopping.
+    import warnings
+    from sklearn.exceptions import ConvergenceWarning
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", ConvergenceWarning)
+        reference.fit(X, sample_weight=weights, use_mini_batch=False)
+    np.testing.assert_allclose(model.refinement_bounds_, reference.lower_bounds_)
+    np.testing.assert_allclose(model.predict_proba(X), reference.predict_proba(X))
+
+
+def test_chunked_soft_labels_and_class_probabilities(inverse_gmm_case, monkeypatch):
+    from kinematic_decompose.mixture import _base
+
+    values, scaler, model, dtype = inverse_gmm_case
+    X = scaler.transform(values)[:, :model.means_.shape[1]].astype(dtype)
+    reference = SimpleNamespace(s={})
+    util.decompose(X, reference, model, -.5, .5, predict_method='soft')
+    expected = model.soft_predict(X, seed=123)
+    monkeypatch.setattr(_base, '_PREDICT_BLOCK', 127)
+    monkeypatch.setattr(util, '_PREDICT_BLOCK', 127)
+    actual = SimpleNamespace(s={})
+    util.decompose(X, actual, model, -.5, .5, predict_method='soft')
+    np.testing.assert_array_equal(model.soft_predict(X, seed=123), expected)
+    np.testing.assert_array_equal(actual.s['label'], reference.s['label'])
+    np.testing.assert_allclose(actual.s['prob'], reference.s['prob'], atol=1e-6)

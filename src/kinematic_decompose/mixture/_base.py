@@ -47,65 +47,54 @@ def _check_shape(param, param_shape, name):
         )
 
 
-_DRIFT_WINDOW = 150       # raw per-iteration lower bounds used by the trend test
-_DRIFT_MIN_POINTS = 40    # fewer points cannot resolve a drift
+_DRIFT_MIN_POINTS = 40    # default for standalone trend diagnostics
 _DRIFT_Z = 3.0            # noise multiplier for the local trend estimate
 
 
-def _hac_slope_se(values, lag=None):
-    """Return the OLS slope of ``values`` and its Bartlett-kernel HAC error.
-
-    ``values`` are the *raw* per-iteration lower bounds, one per mini-batch.
-    They come from disjoint batches, so their residuals are close to white
-    (measured rho1 = -0.01 on TNG cutouts) and the classical HAC estimator is
-    calibrated: verified against 12 independent re-runs of a 1.2M-star galaxy,
-    where the mean reported SE was 1.01x the empirical spread of the slope.
-
-    Two small-sample corrections are applied, because the estimator is used
-    with n ~ 150 rather than asymptotically:
-
-    * each autocovariance uses the unbiased ``n / (n - l)`` divisor;
-    * the result is floored at the naive ``sigma / sqrt(Sxx)``. At small n the
-      noisy cross terms and the ``max(., 0)`` clamp bias the bare Bartlett
-      estimate low by up to a factor of 1.5; the floor removes that.
-
-    The bandwidth follows Andrews' (1991) AR(1) plug-in, i.e. it adapts to the
-    residual persistence instead of using a fixed fraction of the window.
-
-    Returns ``(slope, standard_error, bandwidth)``.
-    """
+def _ols_slope_se(values):
+    """Slope and classical OLS standard error of a raw likelihood window."""
     y = np.asarray(values, dtype=float)
-    n = y.size
-    if n < 3:
-        return 0.0, 0.0, 0
-    t = np.arange(n, dtype=float)
-    tc = t - t.mean()
-    sxx = float(np.dot(tc, tc))
-    slope = float(np.dot(tc, y - y.mean()) / sxx)
-    resid = (y - y.mean()) - slope * tc
-    naive = float(np.sqrt(np.dot(resid, resid) / max(n - 2, 1) / sxx))
-    if naive == 0.0 or not np.isfinite(naive) or float(np.std(resid)) == 0.0:
-        return slope, 0.0, 0
-    rho = float(np.corrcoef(resid[:-1], resid[1:])[0, 1])
-    if not np.isfinite(rho):
-        rho = 0.0
-    rho = float(np.clip(rho, -0.9, 0.9))
-    alpha1 = 4.0 * rho**2 / ((1.0 - rho) ** 2 * (1.0 + rho) ** 2)
-    bandwidth = max(1, min(int(np.ceil(1.1447 * (alpha1 * n) ** (1.0 / 3.0))), n // 2))
-    g = tc * resid
-    s2 = float(np.dot(g, g))
-    for ell in range(1, bandwidth + 1):
-        weight = 1.0 - ell / (bandwidth + 1.0)
-        cross = float(np.dot(g[:-ell], g[ell:])) * n / (n - ell)
-        s2 += 2.0 * weight * cross
-    variance = max(s2, 0.0) / sxx**2
-    return slope, max(float(np.sqrt(variance)), naive), bandwidth
+    n = len(y)
+    x = np.arange(n, dtype=float) - (n - 1) / 2
+    if np.ptp(y) == 0:
+        return 0.0, 0.0
+    centered = y - y.mean()
+    sxx = x @ x
+    slope = (x @ centered) / sxx
+    se = np.linalg.norm(centered - slope * x) / np.sqrt((n - 2) * sxx)
+    return float(slope), float(se)
 
 
-def _drift_upper_bound(values):
+def _batch_drift_window(scores, weights, tol):
+    """Smallest W >= 3 with 6 * predicted slope SE <= tol.
+
+    Estimate the variance of the weighted batch mean from first-step scores
+    using the ratio estimator's influence function. Independent sampling is
+    a planning approximation only. Actual stopping uses the observed OLS SE.
+    None means no finite window (including disabled early stopping).
+    """
+    if tol <= 0 or len(scores) < 2:
+        return None
+    scores = np.asarray(scores, dtype=np.float64)
+    if weights is None:
+        residual = scores - scores.mean()
+    else:
+        weights = np.asarray(weights, dtype=np.float64)
+        residual = (scores - np.average(scores, weights=weights)) * (weights / weights.mean())
+    noise = np.linalg.norm(residual) / len(scores)
+    # W^3 - W >= 12 * (6 * noise / tol)^2.
+    ratio = float(2 * _DRIFT_Z * noise) / float(tol)
+    target = 12 * ratio * ratio
+    if not np.isfinite(target):
+        return None
+    window = max(3, int(np.ceil(np.cbrt(target))))
+    return window + int(window**3 - window < target)
+
+
+def _drift_upper_bound(values, min_points=_DRIFT_MIN_POINTS):
     """Estimate an upper bound on the local per-iteration LB drift magnitude.
 
-    Use ``abs(slope) + 3*SE`` from the raw-history linear trend and its HAC
+    Use ``abs(slope) + 3*SE`` from the raw-history linear trend and its OLS
     standard error. The bound is a rate in nats per sample per iteration; it
     does not depend on the remaining iteration budget. Its uncertainty is
     approximate and local: it cannot exclude a later rise after a flat trace.
@@ -114,11 +103,20 @@ def _drift_upper_bound(values):
     history is too short to resolve anything.
     """
     n = len(values)
-    if n < _DRIFT_MIN_POINTS:
+    if n < max(3, min_points):
         return None, None, None
-    slope, se, _ = _hac_slope_se(values)
+    slope, se = _ols_slope_se(values)
     bound = abs(slope) + _DRIFT_Z * se
     return bound, abs(slope), se
+
+
+_PREDICT_BLOCK = 65536
+
+
+def _sample_labels(resp, rng, xp=np):
+    probs = resp / resp.sum(axis=1, keepdims=True)
+    cumulative = xp.cumsum(probs, axis=1)
+    return (cumulative >= rng.random(len(resp))[:, xp.newaxis]).argmax(axis=1)
 
 
 class BaseMixture(DensityMixin, BaseEstimator, metaclass=ABCMeta):
@@ -287,7 +285,7 @@ class BaseMixture(DensityMixin, BaseEstimator, metaclass=ABCMeta):
         pass
 
     def fit(self, X, y=None, sample_weight=None, use_mini_batch=True,
-            _use_bounded_init=True, _replace_sampling=True):
+            _use_bounded_init=True, _replace_sampling=True, *, full_refine_steps=0):
         """Estimate model parameters with the EM algorithm.
 
         The method fits the model ``n_init`` times and sets the parameters with
@@ -307,6 +305,12 @@ class BaseMixture(DensityMixin, BaseEstimator, metaclass=ABCMeta):
 
         y : Ignored
             Not used, present for API consistency by convention.
+
+        full_refine_steps : int, default=0
+            Extra full-data EM updates after selecting the best mini-batch fit.
+            Requires full responsibility arrays. Stopping diagnostics and
+            lower_bounds_ describe training only. Full-data pre-update bounds
+            are recorded separately in refinement_bounds_.
 
         _use_bounded_init : bool, default=True
             Private: in mini-batch mode, initialize the parameters from a
@@ -336,13 +340,13 @@ class BaseMixture(DensityMixin, BaseEstimator, metaclass=ABCMeta):
         self.fit_predict(X, y, sample_weight, use_mini_batch,
                          _return_labels=False,
                          _use_bounded_init=_use_bounded_init,
-                         _replace_sampling=_replace_sampling)
+                         _replace_sampling=_replace_sampling, full_refine_steps=full_refine_steps)
         return self
 
     @_fit_context(prefer_skip_nested_validation=True)
     def fit_predict(self, X, y=None, sample_weight=None, use_mini_batch=True,
                     _return_labels=True, _use_bounded_init=True,
-                    _replace_sampling=True):
+                    _replace_sampling=True, *, full_refine_steps=0):
         """Estimate model parameters using X and predict the labels for X.
 
         The method fits the model ``n_init`` times and sets the parameters with
@@ -363,6 +367,12 @@ class BaseMixture(DensityMixin, BaseEstimator, metaclass=ABCMeta):
 
         y : Ignored
             Not used, present for API consistency by convention.
+
+        full_refine_steps : int, default=0
+            Extra full-data EM updates after selecting the best mini-batch fit.
+            Requires full responsibility arrays. Stopping diagnostics and
+            lower_bounds_ describe training only. Full-data pre-update bounds
+            are recorded separately in refinement_bounds_.
 
         _return_labels : bool, default=True
             Private: whether to run the final full-data E-step needed to
@@ -390,6 +400,9 @@ class BaseMixture(DensityMixin, BaseEstimator, metaclass=ABCMeta):
                 f"n_samples = {X.shape[0]}"
             )
         self._check_parameters(X, xp=xp)
+
+        if not isinstance(full_refine_steps, Integral) or full_refine_steps < 0:
+            raise ValueError("full_refine_steps must be a non-negative integer")
 
         # batch_size=None -> derive from tv_error via the near-optimal sample
         # complexity of Gaussian mixtures (Ashtiani et al. 2020, Thm 1.5):
@@ -419,6 +432,7 @@ class BaseMixture(DensityMixin, BaseEstimator, metaclass=ABCMeta):
         self.converged_ = False
         # Diagnostics of the stopping rule (populated by the EM loop).
         self.stop_reason_ = None
+        self.drift_window_ = None
         self.drift_ = None
         self.drift_se_ = None
         self.drift_bound_ = None
@@ -427,7 +441,8 @@ class BaseMixture(DensityMixin, BaseEstimator, metaclass=ABCMeta):
  
         for init in range(n_init):
             self._print_verbose_msg_init_beg(init)
-            if use_mini_batch: 
+            drift = drift_se = drift_bound = drift_window = None
+            if use_mini_batch:
                 if do_init:
                     if _use_bounded_init:
                         # bounded subsample init: statistical-power formula
@@ -457,7 +472,6 @@ class BaseMixture(DensityMixin, BaseEstimator, metaclass=ABCMeta):
 
                 lb_window = deque(maxlen=_window_size)
                 mean_window = deque(maxlen=self._MEAN_SMOOTHING)
-                raw_history = deque(maxlen=_DRIFT_WINDOW)
                 prev_smoothed_lb = -xp.inf
                 current_lower_bounds = []
 
@@ -482,7 +496,16 @@ class BaseMixture(DensityMixin, BaseEstimator, metaclass=ABCMeta):
                             None if sample_weight is None else sample_weight[batch_idx]
                         )
 
-                        log_prob_norm, log_resp = self._e_step(mini_X, mini_sample_weight, xp=xp)
+                        if n_iter == 1:
+                            log_prob_norm, log_resp, scores = self._e_step(
+                                mini_X, mini_sample_weight, xp=xp, return_scores=True)
+                            drift_window = _batch_drift_window(scores, mini_sample_weight, self.tol)
+                            del scores
+                            # An unaffordable window must never trigger a shortened test.
+                            fits_budget = drift_window is not None and drift_window <= self.max_iter
+                            raw_history = deque(maxlen=drift_window if fits_budget else 0)
+                        else:
+                            log_prob_norm, log_resp = self._e_step(mini_X, mini_sample_weight, xp=xp)
                         self._m_step(mini_X, log_resp, sample_weight=mini_sample_weight, xp=xp)
                         raw_lb = self._compute_lower_bound(log_resp, log_prob_norm)
                         raw_history.append(float(raw_lb))
@@ -503,21 +526,10 @@ class BaseMixture(DensityMixin, BaseEstimator, metaclass=ABCMeta):
                         else:
                             current_lower_bounds.append(raw_lb)
 
-                        # Trend test on the RAW lower bounds: disjoint batches make
-                        # the residuals nearly white, so the HAC error is calibrated
-                        # (the smoothed series is strongly autocorrelated at n~20 and
-                        # made the same test over-confident by 2-4x).
-                        drift_bound, drift, drift_se = _drift_upper_bound(raw_history)
-                        if drift_bound is not None:
-                            self.drift_ = drift
-                            self.drift_se_ = drift_se
-                            self.drift_bound_ = drift_bound
-                            # Compare the drift with its batch-noise uncertainty,
-                            # in the same per-iteration units. This is a local
-                            # noise-floor test, not a bound on future gains.
-                            if (drift <= _DRIFT_Z * drift_se and n_iter >= self.min_iter):
+                        if fits_budget and len(raw_history) == drift_window:
+                            drift_bound, drift, drift_se = _drift_upper_bound(raw_history, drift_window)
+                            if drift_bound < self.tol and n_iter >= self.min_iter:
                                 converged = True
-                                self.stop_reason_ = "drift_noise"
                                 break
 
                     self._print_verbose_msg_init_end(prev_smoothed_lb, converged)
@@ -528,13 +540,15 @@ class BaseMixture(DensityMixin, BaseEstimator, metaclass=ABCMeta):
                         best_n_iter = n_iter
                         best_lower_bounds = current_lower_bounds
                         self.converged_ = converged
+                        self.drift_window_ = drift_window
+                        self.drift_, self.drift_se_, self.drift_bound_ = drift, drift_se, drift_bound
+                        self.stop_reason_ = "drift_tol" if converged else "max_iter"
             else:
                 if do_init:
                     self._initialize_parameters(X, random_state, xp=xp)
                     self._initialized = True
                 lower_bound = -xp.inf if do_init else self.lower_bound_
                 current_lower_bounds = []
-                raw_history = deque(maxlen=_DRIFT_WINDOW)
 
                 if self.max_iter == 0:
                     best_params = self._get_parameters()
@@ -548,23 +562,14 @@ class BaseMixture(DensityMixin, BaseEstimator, metaclass=ABCMeta):
                         self._m_step(X, log_resp, sample_weight, xp=xp)
                         lower_bound = self._compute_lower_bound(log_resp, log_prob_norm)
                         current_lower_bounds.append(lower_bound)
-                        raw_history.append(float(lower_bound))
 
                         change = lower_bound - prev_lower_bound
                         self._print_verbose_msg_iter_end(n_iter, change)
 
-                        # Full-batch LB has no batch-sampling noise, so retain
-                        # the fixed local-rate tolerance. Curvature within the
-                        # window can still produce nonzero residuals and SE.
-                        drift_bound, drift, drift_se = _drift_upper_bound(raw_history)
-                        if drift_bound is not None:
-                            self.drift_ = drift
-                            self.drift_se_ = drift_se
-                            self.drift_bound_ = drift_bound
-                            if (drift_bound < self.tol and n_iter >= self.min_iter):
-                                converged = True
-                                self.stop_reason_ = "drift_tol"
-                                break
+                        # Match sklearn's full-batch stopping rule, including auto fallback.
+                        if abs(change) < self.tol:
+                            converged = True
+                            break
 
                     self._print_verbose_msg_init_end(lower_bound, converged)
 
@@ -574,6 +579,7 @@ class BaseMixture(DensityMixin, BaseEstimator, metaclass=ABCMeta):
                         best_n_iter = n_iter
                         best_lower_bounds = current_lower_bounds
                         self.converged_ = converged
+                        self.stop_reason_ = "lower_bound_tol" if converged else "max_iter"
 
         # Should only warn about convergence if max_iter > 0, otherwise
         # the user is assumed to have used 0-iters initialization
@@ -594,6 +600,18 @@ class BaseMixture(DensityMixin, BaseEstimator, metaclass=ABCMeta):
         if self.stop_reason_ is None:
             self.stop_reason_ = "max_iter" if self.max_iter > 0 else "no_iterations"
 
+        self.refinement_bounds_ = []
+        if use_mini_batch and self.max_iter > 0 and full_refine_steps:
+            del log_resp
+            for _ in range(full_refine_steps):
+                log_prob_norm, log_resp = self._e_step(X, sample_weight, xp=xp)
+                self._m_step(X, log_resp, sample_weight, xp=xp)
+                self.lower_bound_ = self._compute_lower_bound(log_resp, log_prob_norm)
+                self.refinement_bounds_.append(float(self.lower_bound_))
+                del log_resp
+            # Refresh derived parameters such as precisions_.
+            self._set_parameters(self._get_parameters(), xp=xp)
+
         # Always do a final e-step to guarantee that the labels returned by
         # fit_predict(X) are always consistent with fit(X).predict(X)
         # for any value of max_iter and tol (and any random_state).
@@ -603,7 +621,7 @@ class BaseMixture(DensityMixin, BaseEstimator, metaclass=ABCMeta):
             return xp.argmax(log_resp, axis=1)
         return None
 
-    def _e_step(self, X, sample_weight=None, xp=None):
+    def _e_step(self, X, sample_weight=None, xp=None, *, return_scores=False):
         """E step.
 
         Parameters
@@ -622,9 +640,12 @@ class BaseMixture(DensityMixin, BaseEstimator, metaclass=ABCMeta):
         xp, _ = get_namespace(X, xp=xp)
         log_prob_norm, log_resp = self._estimate_log_prob_resp(X, xp=xp)
         if sample_weight is None:
-            return xp.mean(log_prob_norm), log_resp
+            mean = xp.mean(log_prob_norm)
         else:
-            return xp.average(log_prob_norm, weights=sample_weight), log_resp
+            mean = xp.average(log_prob_norm, weights=sample_weight)
+        if return_scores:
+            return mean, log_resp, log_prob_norm
+        return mean, log_resp
 
     @abstractmethod
     def _m_step(self, X, log_resp, sample_weight=None, xp=None):
@@ -710,12 +731,12 @@ class BaseMixture(DensityMixin, BaseEstimator, metaclass=ABCMeta):
         X = validate_data(self, X, reset=False)
         xp, _ = get_namespace(X)
         rng = xp.random.default_rng(seed)
-        _, log_resp = self._estimate_log_prob_resp(X, xp=xp)
-        resp = xp.exp(log_resp)
-        probs = resp / resp.sum(axis=1, keepdims=True)
-        cum_probs = xp.cumsum(probs, axis=1)
-        rand_vals = rng.random(probs.shape[0])
-        labels = (cum_probs >= rand_vals[:, xp.newaxis]).argmax(axis=1)
+        labels = xp.empty(len(X), dtype=xp.int64)
+        # A single RNG preserves the draw order across consecutive blocks.
+        for start in range(0, len(X), _PREDICT_BLOCK):
+            sl = slice(start, start + _PREDICT_BLOCK)
+            _, log_resp = self._estimate_log_prob_resp(X[sl], xp=xp)
+            labels[sl] = _sample_labels(xp.exp(log_resp), rng, xp)
         return labels
     
     def predict_proba(self, X):

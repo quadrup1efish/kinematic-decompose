@@ -1,3 +1,5 @@
+#include "potential_threads.h"
+#include <cstring>
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
@@ -50,67 +52,12 @@ const units::InternalUnits internalUnits(2.7183 * units::Kpc, 3.1416 * units::My
 double lengthUnit = 1., velocityUnit = 1., massUnit = 1., timeUnit = 1.;
 bool potentialCreated = false;
 
-/// Number of threads used to evaluate a potential over an array of points.
-/// 1 (default) is bit-identical to the serial loop, since every point is
-/// evaluated independently. Only the per-point loops of evaluate() use this
-/// value and threads are created with std::thread (no OpenMP runtime is
-/// involved: mixing the several libomp copies that other packages in the
-/// process pull in crashes the OpenMP thread pool on macOS). Potentials are
-/// always constructed single-threaded, so a built potential is reproducible
-/// bit for bit.
-std::atomic<int> evalThreads(1);
-
-/// Smallest array length worth splitting across threads: below this the thread
-/// launch overhead dominates, so the evaluation stays serial.
-const size_t MIN_POINTS_PER_THREAD = 4096;
-
-/// Run body(i) for i in [0, n) on up to numThreads threads. Each point is
-/// independent; exceptions are rethrown on the calling thread after joining.
 template<typename Body>
-void forEachPoint(const size_t n, const int numThreads, Body body)
+void forEachPoint(size_t n, int numThreads, Body body)
 {
-    const size_t nThreads = numThreads <= 1 ? 1 :
-        std::min(static_cast<size_t>(numThreads), n / MIN_POINTS_PER_THREAD);
-    if(nThreads <= 1) {
-        for(size_t i=0; i<n; ++i)
-            body(i);
-        return;
-    }
-
-    const size_t chunk = (n + nThreads - 1) / nThreads;
-    std::vector<std::thread> workers;
-    workers.reserve(nThreads - 1);
-    std::mutex errorMutex;
-    std::exception_ptr error;
-    auto run = [&](size_t lo, size_t hi) {
-        for(size_t i=lo; i<hi; ++i) {
-            try {
-                body(i);
-            } catch(...) {
-                std::lock_guard<std::mutex> lock(errorMutex);
-                if(!error)
-                    error = std::current_exception();
-            }
-        }
-    };
-    auto join = [&]() {
-        for(std::thread& worker: workers)
-            if(worker.joinable()) worker.join();
-    };
-    try {
-        for(size_t t=1; t<nThreads; ++t) {
-            const size_t lo = t*chunk, hi = std::min(n, lo + chunk);
-            if(lo >= hi) break;
-            workers.emplace_back([&, lo, hi]() { run(lo, hi); });
-        }
-    } catch(...) {
-        join();
-        throw;
-    }
-    run(0, std::min(n, chunk));
-    join();
-    if(error)
-        std::rethrow_exception(error);
+    potential_threads::forRanges(n, numThreads, [&](size_t lo, size_t hi) {
+        for(size_t i=lo; i<hi; ++i) body(i);
+    });
 }
 
 units::ExternalUnits externalUnits()
@@ -332,28 +279,57 @@ PtrPotential readPotential(const std::string& path, const units::ExternalUnits& 
 }
 
 PtrPotential makeMultipole(
-    py::array_t<double, py::array::c_style | py::array::forcecast> positions,
-    py::array_t<double, py::array::c_style | py::array::forcecast> masses,
+    py::array positions,
+    py::array masses,
     py::object softening, const std::string& symmetry, int lmax, int mmax,
     unsigned int gridSizeR, double rmin, double rmax)
 {
+    // Read strided NumPy buffers directly, including zero-stride broadcasts.
+    // memcpy also handles unaligned views. Keep all arithmetic in double.
+    auto normalize = [](py::array a) -> py::array {
+        if(a.dtype().is(py::dtype::of<float>()) || a.dtype().is(py::dtype::of<double>()))
+            return a;
+        return py::array_t<double, py::array::forcecast>(a);
+    };
+    positions = normalize(positions);
+    masses = normalize(masses);
     auto p = positions.request(), m = masses.request();
-    if(p.ndim != 2 || p.shape[1] != 3 || m.ndim != 1 || p.shape[0] != m.shape[0])
-        throw std::invalid_argument("positions must be (N,3) and masses must be (N,)");
-    const size_t n = static_cast<size_t>(p.shape[0]);
-    const double* pp = static_cast<const double*>(p.ptr);
-    const double* mm = static_cast<const double*>(m.ptr);
+    if(p.ndim != 2 || p.shape[1] != 3 ||
+        !(m.ndim == 0 || (m.ndim == 1 && p.shape[0] == m.shape[0])))
+        throw std::invalid_argument("positions must be (N,3) and masses must be (N,) or scalar");
+    const py::ssize_t n = p.shape[0];
+    const py::ssize_t massStride = m.ndim ? m.strides[0] : 0;
+    auto read = [](const py::buffer_info& a, py::ssize_t offset) -> double {
+        const char* ptr = static_cast<const char*>(a.ptr) + offset;
+        if(a.itemsize == sizeof(float)) {
+            float value;
+            std::memcpy(&value, ptr, sizeof(value));
+            return value;
+        }
+        double value;
+        std::memcpy(&value, ptr, sizeof(value));
+        return value;
+    };
     // Parse only supported phi-independent requests here. Leave unsupported
     // requests at the original validation point to preserve error priority.
     const char symcode = symmetry.empty() ? '\0' : std::tolower(symmetry[0]);
     const bool knownAxisym = symcode=='s' || symcode=='a';
     const coord::SymmetryType requestedSym = knownAxisym ? parseSymmetry(symmetry) : coord::ST_NONE;
     particles::ParticleArray<coord::PosCyl> particles;
-    particles.data.reserve(n);
-    for(size_t i=0; i<n; ++i) {
-        const double x=pp[3*i], y=pp[3*i+1], z=pp[3*i+2];
-        particles.add(coord::PosCyl(std::hypot(x,y)*lengthUnit, z*lengthUnit,
-            knownAxisym ? 0. : std::atan2(y,x)), mm[i]*massUnit);
+    const bool radial = requestedSym==coord::ST_SPHERICAL && massStride==0 &&
+        n>0 && !softening.is_none();
+    std::vector<double> radii;
+    if(radial) radii.resize(n);
+    else particles.data.reserve(n);
+    for(py::ssize_t i=0; i<n; ++i) {
+        const py::ssize_t row = i*p.strides[0];
+        const double x=read(p,row), y=read(p,row+p.strides[1]), z=read(p,row+2*p.strides[1]);
+        const double R=std::hypot(x,y)*lengthUnit, Z=z*lengthUnit;
+        if(radial)
+            radii[i] = std::sqrt(pow_2(R) + pow_2(Z));
+        else
+            particles.add(coord::PosCyl(R, Z, knownAxisym ? 0. : std::atan2(y,x)),
+                read(m,i*massStride)*massUnit);
     }
     std::vector<double> eps;
     if(!softening.is_none()) {
@@ -368,7 +344,10 @@ PtrPotential makeMultipole(
                 throw std::invalid_argument("softening values must be finite and positive");
             value *= lengthUnit;
         }
-        return potential::Multipole::createSoftened(particles, eps, knownAxisym ? requestedSym : parseSymmetry(symmetry),
+        const potential::MultipoleSource source = radial ?
+            potential::MultipoleSource(radii, read(m,0)*massUnit) :
+            potential::MultipoleSource(particles);
+        return potential::Multipole::createSoftened(source, eps, knownAxisym ? requestedSym : parseSymmetry(symmetry),
             lmax, mmax, gridSizeR, rmin*lengthUnit, rmax*lengthUnit);
     }
     return potential::Multipole::create(particles, knownAxisym ? requestedSym : parseSymmetry(symmetry), lmax, mmax,
@@ -389,7 +368,7 @@ py::object evaluateDensity(const PtrPotential& pot,
     const double scale=lengthUnit*lengthUnit*lengthUnit/massUnit;
     py::array_t<double> out(n);
     double* result=out.mutable_data();
-    forEachPoint(n, evalThreads.load(), [&](size_t i) {
+    forEachPoint(n, potential_threads::limit().load(), [&](size_t i) {
         result[i]=pot->density(coord::PosCar(xyz[3*i]*lengthUnit,
             xyz[3*i+1]*lengthUnit, xyz[3*i+2]*lengthUnit))*scale;
     });
@@ -408,7 +387,7 @@ py::array_t<double> evaluate(const PtrPotential& pot,
     const double* xyz=static_cast<const double*>(p.ptr);
     const double scale=lengthUnit/(velocityUnit*velocityUnit);
     const double velScale=velocityUnit*velocityUnit;
-    const int numThreads = evalThreads.load();
+    const int numThreads = potential_threads::limit().load();
     if(wantForce) {
         py::array_t<double> out({n, size_t(3)});
         double* result=out.mutable_data();
@@ -435,17 +414,12 @@ PYBIND11_MODULE(_potential, m)
 {
     m.doc() = "Narrow Agama-compatible native Multipole and Composite backend";
     m.def("set_num_threads", [](int numThreads) {
-        evalThreads.store(std::max(1, numThreads));
+        potential_threads::limit().store(std::max(1, numThreads));
     }, py::arg("num_threads")=1,
-        "Set the number of threads used to evaluate a Potential on an array of\n"
-        "points (1 = single-threaded, the default). Points are evaluated\n"
-        "independently, so returned values are identical for any thread count;\n"
-        "only wall time changes. Arrays shorter than 4096 points always stay on\n"
-        "one thread. Construction is always single-threaded, so a built\n"
-        "potential is reproducible bit for bit.");
+        "Set the thread limit for particle harmonics and array evaluation (default 1).");
     m.def("num_threads", []() {
-        return evalThreads.load();
-    }, "Return the thread count used for array evaluation.");
+        return potential_threads::limit().load();
+    }, "Return the native potential thread limit.");
     m.def("setUnits", [](double mass, double length, double velocity, double time) {
         const double oldLength=lengthUnit, oldVelocity=velocityUnit;
         const double oldMass=massUnit, oldTime=timeUnit;
@@ -482,8 +456,8 @@ PYBIND11_MODULE(_potential, m)
             if(!writePotentialFile(path, *self.potential))
                 throw std::runtime_error("failed to export potential: " + path);
         });
-    m.def("multipole", [](py::array_t<double, py::array::c_style | py::array::forcecast> positions,
-        py::array_t<double, py::array::c_style | py::array::forcecast> masses,
+    m.def("multipole", [](py::array positions,
+        py::array masses,
         py::object softening, const std::string& symmetry, int lmax, int mmax,
         unsigned int gridSizeR, double rmin, double rmax) {
         PtrPotential result=makeMultipole(positions, masses, softening, symmetry,

@@ -1,4 +1,6 @@
+#include "potential_threads.h"
 #include "potential_multipole.h"
+#include <limits>
 #include "math_core.h"
 #include "math_specfunc.h"
 #include "math_spline.h"
@@ -305,64 +307,48 @@ void computeSphHarmCoefs(const BaseDensityOrPotential& src,
 // This saves memory, since only the arrays for harmonic coefficients allowed
 // by the indexing scheme are allocated and returned.
 // \note OpenMP-parallelized loop over particles.
+template<typename Storage>
 void computeSphericalHarmonicsFromParticles(
-    const particles::ParticleArray<coord::PosCyl> &particles,
+    const MultipoleSource &particles,
     const math::SphHarmIndices &ind,
     std::vector<double> &particleRadii,
-    std::vector< std::vector<double> > &coefs)
+    std::vector< std::vector<Storage> > &coefs, bool skipMonopole=false, size_t offset=0, size_t count=std::numeric_limits<size_t>::max())
 {
     // allocate space for non-trivial harmonics only (depending on the symmetry)
-    ptrdiff_t nbody = particles.size();
-    particleRadii.resize(nbody);
+    ptrdiff_t nbody = std::min(count, particles.size()-offset);
+    if(!skipMonopole) particleRadii.resize(nbody);
     coefs.resize(ind.size());
-    for(int m=ind.mmin(); m<=ind.mmax; m++)
-        for(int l=ind.lmin(m); l<=ind.lmax; l+=ind.step)
+    for(int m=ind.mmin(); m<=ind.mmax; m++) {
+        for(int l=skipMonopole && m==0 ? ind.step : ind.lmin(m); l<=ind.lmax; l+=ind.step)
             coefs[ind.index(l, m)].resize(nbody);
+    }
     bool needSine = ind.mmin()<0;
-    std::string errorMsg;
-    utils::CtrlBreakHandler cbrk;  // catch Ctrl-Break keypress
-    bool stop = false;
-#ifdef _OPENMP
-#pragma omp parallel
-#endif
-    {
+    utils::CtrlBreakHandler cbrk;
+    potential_threads::forRanges(nbody, potential_threads::limit().load(), [&](size_t lo, size_t hi) {
         // thread-local temporary arrays for Legendre and trigonometric functions
         std::vector<double> tmp(ind.lmax+2+2*ind.mmax);
         double *leg = &tmp[0], *trig = leg + ind.lmax+1;
         trig[0] = 1.;  // stores cos(0*phi), which is not computed by trigMultiAngle
-#ifdef _OPENMP
-#pragma omp for schedule(static)
-#endif
-        for(ptrdiff_t i=0; i<nbody; i++) {
-            if(stop) continue;
-            if(cbrk.triggered()) stop = true;
-            // compute Y_lm for each particle
-            try{
-                const coord::PosCyl& pos = particles.point(i);
-                double r   = sqrt(pow_2(pos.R) + pow_2(pos.z));
-                double tau = pos.z == 0 ? 0 : pos.z / (r + pos.R);
-                particleRadii[i] = r;
-                math::trigMultiAngle(pos.phi, ind.mmax, needSine, trig+1 /* start from m=1 */);
-                for(int m=0; m<=ind.mmax; m++) {
-                    double mult = 2*M_SQRTPI * (m==0 ? 1 : M_SQRT2);
-                    math::sphHarmArray(ind.lmax, m, tau, leg);
-                    for(int l=ind.lmin(m); l<=ind.lmax; l+=ind.step)
-                        coefs[ind.index(l, m)][i] = mult * leg[l-m] * trig[m];
-                    if(needSine && m>0)
-                        for(int l=ind.lmin(-m); l<=ind.lmax; l+=ind.step)
-                            coefs[ind.index(l, -m)][i] = mult * leg[l-m] * trig[ind.mmax+m];
-                }
-            }
-            catch(std::exception& e) {
-                errorMsg = e.what();
-                stop = true;
+        for(size_t i=lo; i<hi; ++i) {
+            if(cbrk.triggered()) break;
+            const coord::PosCyl& pos = particles.point(offset+i);
+            double r   = sqrt(pow_2(pos.R) + pow_2(pos.z));
+            double tau = pos.z == 0 ? 0 : pos.z / (r + pos.R);
+            if(!skipMonopole) particleRadii[i] = r;
+            math::trigMultiAngle(pos.phi, ind.mmax, needSine, trig+1 /* start from m=1 */);
+            for(int m=0; m<=ind.mmax; m++) {
+                double mult = 2*M_SQRTPI * (m==0 ? 1 : M_SQRT2);
+                math::sphHarmArray(ind.lmax, m, tau, leg);
+                for(int l=skipMonopole && m==0 ? ind.step : ind.lmin(m); l<=ind.lmax; l+=ind.step)
+                    coefs[ind.index(l, m)][i] = mult * leg[l-m] * trig[m];
+                if(needSine && m>0)
+                    for(int l=ind.lmin(-m); l<=ind.lmax; l+=ind.step)
+                        coefs[ind.index(l, -m)][i] = mult * leg[l-m] * trig[ind.mmax+m];
             }
         }
-    }
+    }, 2048);  // up to four workers per 8192-particle tile
     if(cbrk.triggered())
         throw std::runtime_error(cbrk.message());
-    if(!errorMsg.empty())
-        throw std::runtime_error("computeSphericalHarmonicsFromParticles: " + errorMsg);
 }
 
 
@@ -536,7 +522,7 @@ void chooseGridRadii(const particles::ParticleArray<coord::PosCyl>& particles,
 /// that reaches the origin cannot be covered by a logarithmic grid, so there
 /// the inner limit stays at 0.1*h and the innermost tenth of such a kernel is
 /// still extrapolated, as before.  The clamp only ever widens the grid.
-void chooseGridRadiiSoftened(const particles::ParticleArray<coord::PosCyl>& particles,
+void chooseGridRadiiSoftened(const MultipoleSource& particles,
     const std::vector<double>& softening, unsigned int gridSizeR,
     double& rmin, double& rmax)
 {
@@ -550,8 +536,7 @@ void chooseGridRadiiSoftened(const particles::ParticleArray<coord::PosCyl>& part
         hmax = std::max(hmax, h);
         if(particles.mass(i)==0)
             continue;
-        const coord::PosCyl& point = particles.point(i);
-        const double r = sqrt(pow_2(point.R) + pow_2(point.z));
+        const double r = particles.radius(i);
         if(!std::isfinite(r))
             throw std::invalid_argument(
                 "Particle radii must be finite for softened Multipole construction");
@@ -564,12 +549,12 @@ void chooseGridRadiiSoftened(const particles::ParticleArray<coord::PosCyl>& part
         return;
     }
     std::vector<double> radii;
+    radii.reserve(particles.size());
     double prmin=INFINITY, prmax=0;
     for(size_t i=0; i<particles.size(); i++) {
         if(particles.mass(i)==0)
             continue;
-        const coord::PosCyl& point = particles.point(i);
-        double r = sqrt(pow_2(point.R) + pow_2(point.z));
+        double r = particles.radius(i);
         if(r>0) {
             radii.push_back(r);
             prmin = std::min(prmin, r);
@@ -982,7 +967,7 @@ void computeDensityCoefsSph(const math::IFunctionNdim& src,
     and also used parallelized loop over particles in computeSphericalHarmonicsFromParticles().
 */
 void computeDensityCoefsFromParticles(
-    const particles::ParticleArray<coord::PosCyl> &particles,
+    const MultipoleSource &particles,
     const math::SphHarmIndices &ind,
     const std::vector<double> &gridRadii,
     std::vector< std::vector<double> > &coefs,
@@ -998,14 +983,15 @@ void computeDensityCoefsFromParticles(
     coefs.assign(ind.size(), std::vector<double>(gridSizeR, 0.));
 
     // compute the sph-harm coefs at each particle's radius
-    std::vector<std::vector<double> > harmonics(ind.size());
+    // Only cache angular samples in FP32. The monopole uses the original
+    // double masses, and log radii, spline fits and reductions stay in FP64.
     std::vector<double> particleRadii;
-    computeSphericalHarmonicsFromParticles(particles, ind, particleRadii, harmonics);
-    size_t nbody = particleRadii.size();
-
-    // convert the radii to log-radii and store particle masses in the {l=0,m=0} harmonic
+    const size_t nbody = particles.size();
+    particleRadii.resize(nbody);
+    std::vector<double> masses(nbody);
     for(size_t i=0; i<nbody; i++) {
-        if((harmonics[0][i] = particles.mass(i)) == 0) continue;   // ignore particles with zero mass
+        particleRadii[i] = particles.radius(i);
+        if((masses[i] = particles.mass(i)) == 0) continue;
         if(particleRadii[i] == 0)
             throw std::runtime_error("Multipole: no massive particles at r=0 allowed");
         particleRadii[i] = log(particleRadii[i]);
@@ -1013,7 +999,7 @@ void computeDensityCoefsFromParticles(
 
     // construct the l=0 harmonic using a penalized log-density estimate
     math::CubicSpline spl0(gridLogRadii, math::splineLogDensity<3>(
-        gridLogRadii, particleRadii, /*weights*/harmonics[0],
+        gridLogRadii, particleRadii, /*weights*/masses,
         math::FitOptions(math::FO_INFINITE_LEFT | math::FO_INFINITE_RIGHT | math::FO_PENALTY_3RD_DERIV)));
     std::vector<double> fittedLogValues(gridSizeR);
     bool lostMonopole = false;
@@ -1049,59 +1035,31 @@ void computeDensityCoefsFromParticles(
     if(ind.size()==1)
         return;
 
-    // obtain the list of nontrivial l>0 harmonics
-    std::vector<unsigned int> nonzeroCoefs;
-    for(unsigned int c=1; c<ind.size(); c++)
-        if(!harmonics[c].empty())
-            nonzeroCoefs.push_back(c);
-    int nonzeroCoefsSize = nonzeroCoefs.size();
-
     // construct the l>0 terms by fitting a penalized smoothing spline,
     // where the penalty is given for "wiggliness" of the curve.
     // The amount of smoothing is specified through the number of "equivalent degrees of freedom" (EDF),
     // which ranges between 2 (infinite penalty resulting in a straight-line fit)
     // to gridSizeR for the case of zero penalty.
     // we set edf roughly half-way between the two extremes for the default value of smoothing=1
-    math::SplineApprox fitter(gridLogRadii, particleRadii, /*weights*/harmonics[0]);
-    double edf = 2 + (gridSizeR-2) / (smoothing+1);
-    std::string errorMsg;
-    utils::CtrlBreakHandler cbrk;  // catch Ctrl-Break keypress
-    bool stop = false;
-    if(nonzeroCoefsSize>0) {
-        try {
-            // All channels use the same fitter and EDF; prepare their common lambda once.
-            const math::SplineApprox::PreparedEDF prepared = fitter.prepareEDF(edf);
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static)
-#endif
-            for(int h=0; h<nonzeroCoefsSize; h++) {
-                if(stop) continue;
-                if(cbrk.triggered()) stop = true;
-                try{
-                    math::CubicSpline splc(gridLogRadii, fitter.fit(harmonics[nonzeroCoefs[h]], prepared));
-                    // multiply the coefs by the value of the l=0 term (which is the spherical density estimate)
-                    for(unsigned int k=0; k<gridSizeR; k++) {
-                        double ratio = splc(gridLogRadii[k]);
-                        coefs[nonzeroCoefs[h]][k] = ratio * coefs[0][k];
-                        if(logDensityAndRatios && !logDensityAndRatios->empty())
-                            (*logDensityAndRatios)[nonzeroCoefs[h]][k] = ratio;
-                    }
-                }
-                catch(std::exception& e) {
-                    errorMsg = e.what();
-                    stop = true;
-                }
-            }
-        }
-        catch(std::exception& e) {
-            errorMsg = e.what();
-            stop = true;
+    const double edf = 2 + (gridSizeR-2) / (smoothing+1);
+    // Read all m together so each particle needs a single trigonometric
+    // recurrence. Neither angular samples nor spline rows grow with N.
+    const std::vector<std::vector<double> > fits = math::SplineApprox::fitBlocks(
+        gridLogRadii, particleRadii, masses, edf,
+        [&](size_t offset, size_t count, math::SplineApprox::SampleBlock& block) {
+            computeSphericalHarmonicsFromParticles(particles, ind, particleRadii,
+                block, true, offset, count);
+        });
+    for(unsigned int c=1; c<ind.size(); ++c) {
+        if(fits[c].empty()) continue;
+        math::CubicSpline splc(gridLogRadii, fits[c]);
+        for(unsigned int k=0; k<gridSizeR; ++k) {
+            double ratio = splc(gridLogRadii[k]);
+            coefs[c][k] = ratio * coefs[0][k];
+            if(logDensityAndRatios && !logDensityAndRatios->empty())
+                (*logDensityAndRatios)[c][k] = ratio;
         }
     }
-    if(cbrk.triggered())
-        throw std::runtime_error(cbrk.message());
-    if(!errorMsg.empty())
-        throw std::runtime_error("Multipole: " + errorMsg);
 }
 
 // potential coefs from potential
@@ -1311,7 +1269,7 @@ void softenedKernelAngularMoments(double radius, double particleRadius, double h
 // and offset differ.  ``harmonics`` is [nbody * numActive] and is fully
 // overwritten, so it is deliberately left uninitialised by the caller.
 void computeSphericalHarmonicsParticleMajor(
-    const particles::ParticleArray<coord::PosCyl> &particles,
+    const MultipoleSource &particles,
     const math::SphHarmIndices &ind,
     const std::vector<size_t> &rankByParticle,
     const std::vector<int> &columnOfCoef,
@@ -1565,7 +1523,7 @@ struct SoftenedMonopoleFarField
     \param[out] coefs[0], coefs[1]  receive Phi_{l,m}(r_k) and dPhi_{l,m}/dr.
 */
 void computeSoftenedPotentialCoefs(
-    const particles::ParticleArray<coord::PosCyl>& particles,
+    const MultipoleSource& particles,
     const std::vector<double>& softening, const math::SphHarmIndices& ind,
     const std::vector<double>& gridRadii,
     std::vector< std::vector<double> > coefs[2])
@@ -1588,18 +1546,16 @@ void computeSoftenedPotentialCoefs(
         return;
 
     // particle radii and softening lengths, validated once
-    std::vector<double> particleRadii(nbody), particleSoftening(nbody);
+    std::vector<double> particleRadii(nbody);
     for(size_t i=0; i<nbody; i++) {
         const double h = softening[softening.size()==1 ? 0 : i];
         if(!(h>0) || !std::isfinite(h))
             throw std::invalid_argument("Softening lengths must be finite and positive");
-        const coord::PosCyl& pos = particles.point(i);
-        const double radius = sqrt(pow_2(pos.R) + pow_2(pos.z));
+        const double radius = particles.radius(i);
         if(!std::isfinite(radius))
             throw std::invalid_argument(
                 "Particle radii must be finite for softened Multipole construction");
         particleRadii[i] = radius;
-        particleSoftening[i] = h;
     }
 
     // The requested symmetry may exclude (l,m) pairs, so enumerate the stored
@@ -1667,7 +1623,7 @@ void computeSoftenedPotentialCoefs(
 
     for(size_t j=0; j<nbody; j++) {
         const size_t i = particleOrder[j];
-        const double a = particleRadii[i], h = particleSoftening[i];
+        const double a = particleRadii[i], h = softening[softening.size()==1 ? 0 : i];
         const double bandLo = std::max(0., a - h), bandHi = a + h;
         const double mass = particles.mass(i);
         const double* harmonicRow = harmonics.get() + j*nactive;
@@ -2305,7 +2261,7 @@ void addCentralKernel(double mass, double h, const std::vector<double>& radii,
 } // anonymous namespace
 
 shared_ptr<const Multipole> Multipole::createSoftened(
-    const particles::ParticleArray<coord::PosCyl>& particles,
+    const MultipoleSource& particles,
     const std::vector<double>& softening, coord::SymmetryType sym, int lmax, int mmax,
     unsigned int gridSizeR, double rmin, double rmax, bool fixOrder)
 {
@@ -2321,6 +2277,8 @@ shared_ptr<const Multipole> Multipole::createSoftened(
         else
             throw std::invalid_argument("Multipole: symmetry is not specified");
     }
+    if(particles.radial() && !isSpherical(sym))
+        throw std::invalid_argument("Radial sources require spherical symmetry");
     // The grid chooser already handles scalar or per-particle support radii.
     chooseGridRadiiSoftened(particles, softening, gridSizeR, rmin, rmax);
     std::vector<double> gridRadii = math::createExpGrid(gridSizeR, rmin, rmax);
@@ -2364,14 +2322,23 @@ shared_ptr<const Multipole> Multipole::createSoftened(
         }
         // Most snapshots have no positive central particle: fit the original
         // immutable array directly. Zero-mass central particles remain present.
-        if(centralMass!=0)
+        std::vector<double> noncentralRadii;
+        MultipoleSource fitParticles = particles;
+        if(centralMass!=0 && particles.radial()) {
+            noncentralRadii.reserve(noncentralMassive);
+            for(size_t i=0; i<particles.size(); ++i)
+                if(particles.radius(i)!=0)
+                    noncentralRadii.push_back(particles.radius(i));
+            fitParticles = MultipoleSource(noncentralRadii, particles.mass(0));
+        } else if(centralMass!=0) {
+            noncentral.data.reserve(particles.size());
             for(size_t i=0; i<particles.size(); i++) {
                 const coord::PosCyl& p=particles.point(i);
                 if(!(p.R==0 && p.z==0 && particles.mass(i)>0))
                     noncentral.add(p,particles.mass(i));
             }
-        const particles::ParticleArray<coord::PosCyl>& fitParticles =
-            centralMass!=0 ? noncentral : particles;
+            fitParticles = MultipoleSource(noncentral);
+        }
         coefsPot[0].assign(ind.size(), std::vector<double>(gridRadii.size(),0.));
         coefsPot[1]=coefsPot[0];
         if(noncentralMassive>0) {

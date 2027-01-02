@@ -35,14 +35,15 @@ def test_dip_matches_per_bin_reconstruction():
     assert energy.dip_from_counts(counts, centers, .2) == (20000, *diptest(sample))
 
 
-def test_catalog_and_paper_inputs(tmp_path):
+@pytest.mark.parametrize("table", ["catalog", "catalog_v2"])
+def test_catalog_and_paper_inputs(tmp_path, table):
     pytest.importorskip("diptest")
     path = tmp_path / "catalog.h5"
     cat = np.array([(99, i, 1e10, 1., False) for i in range(4)],
                    dtype=[("snapNum", "i4"), ("subfindID", "i8"), ("mass_star", "f8"),
                           ("r50", "f8"), ("skipped", "?")])
     with h5py.File(path, "w") as f, h5py.File(tmp_path / "ecut_snap_099.h5", "w") as side:
-        f["catalog_v2"] = cat
+        f[table] = cat
         for i, n in enumerate((2000, 80, 0)):
             parent = f.create_group(f"99/{i}")
             parent.attrs["_eoemin_cut"] = -.65

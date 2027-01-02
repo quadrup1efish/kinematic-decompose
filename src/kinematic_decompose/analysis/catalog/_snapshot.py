@@ -15,7 +15,8 @@ from ..velocity_offset import G_KPC_KMS2_MSOL, baryonic_velocity_offset, particl
 from ..velocity_offset import measure_streamed_dm_offset
 from ._spheroid import write_distribution
 from ._decomposition import save_structure_properties, train_auto_gaussian_mixture_model
-from ._evolution import _find_prev_snap_in_pairs, _run_evolution_step, assembly_window, trace_sfh_edges
+from ._evolution import (_extend_ids, _find_prev_snap_in_pairs, _run_evolution_step,
+                         assembly_window, trace_sfh_edges)
 from ._storage import (
     CGM_COLUMNS, _catalog_key_index,
     _cached_payload_valid, _clear_snapshot_payload, _commit_snapshot,
@@ -140,23 +141,27 @@ def compute_and_store(h5, snapNum, subfindID, basePath, *, overwrite=False,
     n_parts = int(subhalo['SubhaloLenType'][4])
     print(f"  {data_key}: n_particles={n_parts}")
 
-    if n_parts >= N_DECOMPOSE:
-        print(f"  [FULL] {data_key}")
-        return _full_decompose(
-            h5, data_grp, data_key, snapNum, subfindID,
-            basePath, overwrite,
-            track_evolution, evo, accum, evo_structures,
-            i_pair, pairs, iord_in, iord_ex, snap_to_idx,
-            last_full_decomp_snap=last_full_decomp_snap,
-            snapnum_to_age=snapnum_to_age)
-    else:
-        print(f"  [TRACE] {data_key} (n={n_parts} < {N_DECOMPOSE})")
-        return _trace_sfh(
-            h5, data_grp, data_key, snapNum, subfindID,
-            basePath, n_parts, overwrite,
-            track_evolution, evo, accum, evo_structures,
-            i_pair, pairs, iord_in, iord_ex, snap_to_idx,
-            last_full_decomp_snap=last_full_decomp_snap, snapnum_to_age=snapnum_to_age)
+    try:
+        if n_parts >= N_DECOMPOSE:
+            print(f"  [FULL] {data_key}")
+            return _full_decompose(
+                h5, data_grp, data_key, snapNum, subfindID,
+                basePath, overwrite,
+                track_evolution, evo, accum, evo_structures,
+                i_pair, pairs, iord_in, iord_ex, snap_to_idx,
+                last_full_decomp_snap=last_full_decomp_snap,
+                snapnum_to_age=snapnum_to_age)
+        else:
+            print(f"  [TRACE] {data_key} (n={n_parts} < {N_DECOMPOSE})")
+            return _trace_sfh(
+                h5, data_grp, data_key, snapNum, subfindID,
+                basePath, n_parts, overwrite,
+                track_evolution, evo, accum, evo_structures,
+                i_pair, pairs, iord_in, iord_ex, snap_to_idx,
+                last_full_decomp_snap=last_full_decomp_snap, snapnum_to_age=snapnum_to_age)
+    finally:
+        # Collect cycles after the worker frame (including subviews) is gone.
+        gc.collect()
 
 
 def _full_decompose(h5, data_grp, data_key, snapNum, subfindID,
@@ -182,7 +187,8 @@ def _full_decompose(h5, data_grp, data_key, snapNum, subfindID,
 
     # 二次检查：加载完整粒子后可能发现不足
     if n_parts < N_DECOMPOSE:
-        #del snap, pot; gc.collect()
+        del snap
+        gc.collect()
         print(f"  → Fallback to trace (n={n_parts})")
         return _trace_sfh(h5, data_grp, data_key, snapNum, subfindID,
                           basePath, n_parts, overwrite,
@@ -200,6 +206,8 @@ def _full_decompose(h5, data_grp, data_key, snapNum, subfindID,
     if len(snap.s):
         snap.s['vel'][:] -= np.asarray(vcen)
 
+    del core, vcen
+
     # ── 分解 ──
     with snap.faceon(align_with='star',
                      range=[3 * snap.properties['eps'], 5 * snap.s.r50],
@@ -212,10 +220,14 @@ def _full_decompose(h5, data_grp, data_key, snapNum, subfindID,
             galaxy, trainer=lambda prepared, potential: train_auto_gaussian_mixture_model(
                 prepared, potential, eoemin_distribution=eoemin_distribution),
             store_probabilities=False)
+        del X
         structure_dict = save_structure_properties(galaxy)
         gmm_dict = util.decompose_mixture_model(model, eoemin_cut,
                                                 jzojc_cut, -jzojc_cut)
-        del X
+        del model
+        # Keep the face-on circularity for migration cuts after restoring box axes.
+        if track_evolution:
+            faceon_eta = np.asarray(galaxy.s['jzojc'])
     print('  [FULL] Finish training')
 
     # ── 写入 H5 ──
@@ -230,6 +242,7 @@ def _full_decompose(h5, data_grp, data_key, snapNum, subfindID,
     data_grp.attrs['_eoemin_cut'] = float(eoemin_cut)
     write_snapshot_data(data_grp, structure_dict)
     write_potential(data_grp, pot)
+    del pot
     write_distribution(data_grp, eoemin_distribution)
     if gmm_dict:
         write_dict_to_group(data_grp.require_group('gmm'), gmm_dict)
@@ -251,10 +264,9 @@ def _full_decompose(h5, data_grp, data_key, snapNum, subfindID,
             h5, data_grp, snap, galaxy, structure_dict,
             evo, accum, evo_structures, i_pair, pairs,
             iord_in, iord_ex, snap_to_idx, snapNum,
-            last_full_decomp_snap=last_full_decomp_snap, snapnum_to_age=snapnum_to_age)
+            last_full_decomp_snap=last_full_decomp_snap, snapnum_to_age=snapnum_to_age,
+            faceon_eta=faceon_eta)
     _commit_snapshot(h5, snapNum, subfindID, data_grp, structure_dict)
-    del snap, galaxy, model, eoemin_cut, jzojc_cut, structure_dict, gmm_dict, pot
-    gc.collect()
     print(f"    {data_key} done")
 
     # ★ 做了完整分解 → 更新 last_full_decomp_snap
@@ -275,7 +287,7 @@ def _trace_sfh(h5, data_grp, data_key, snapNum, subfindID,
 
     if track_evolution and accum is not None and iord_ex is not None:
         last_snap = _find_prev_snap_in_pairs(pairs, i_pair) if pairs is not None else 0
-        accum['ex_all'].extend(assembly_window(iord_ex, last_snap, snapNum).tolist())
+        _extend_ids(accum['ex_all'], assembly_window(iord_ex, last_snap, snapNum))
 
     # 空星系
     if result[0] is EMPTY_STELLAR_TRACE:
@@ -358,6 +370,4 @@ def _trace_sfh(h5, data_grp, data_key, snapNum, subfindID,
         evo_grp = data_grp.require_group('evolution')
         write_evolution_data(evo_grp, evo, evo_structures or ['star'])
     _commit_snapshot(h5, snapNum, subfindID, data_grp, structure_dict_light)
-    del snap
-    gc.collect()
     return data_grp, True, last_full_decomp_snap

@@ -82,6 +82,7 @@ In the 3d case, the amplitudes are directly used with a cubic (N=3) 3d B-spline 
 
 */
 #pragma once
+#include <functional>
 #include "math_base.h"
 #include "math_linalg.h"
 
@@ -1274,9 +1275,18 @@ public:
     SplineApprox(
         const std::vector<double>& grid,
         const std::vector<double>& xvalues,
-        const std::vector<double>& weights = std::vector<double>());
+        std::vector<double> weights = std::vector<double>());
 
     ~SplineApprox();
+
+    /// Common-grid EDF fits without retaining an N-row basis or N samples per channel.
+    /// The reader fills [offset, offset+count) for each active channel. Empty channels
+    /// stay empty. Accumulate in input order in double precision.
+    typedef std::vector<std::vector<float> > SampleBlock;
+    typedef std::function<void(size_t, size_t, SampleBlock&)> BlockReader;
+    static std::vector<std::vector<double> > fitBlocks(
+        const std::vector<double>& grid, const std::vector<double>& xvalues,
+        const std::vector<double>& weights, double edf, const BlockReader& reader);
 
     /** perform actual fitting for the array of y values with the given smoothing parameter.
         \param[in]  yvalues is the array of data points corresponding to x values

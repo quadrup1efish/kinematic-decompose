@@ -584,14 +584,14 @@ class GaussianMixture(BaseMixture):
 
     tol : float, default=1e-3
         Tolerance on the local lower-bound drift rate, in nats per sample per
-        iteration, used only in the effective full-batch branch, which stops
-        when ``abs(slope) + 3 * SE < tol``. The mini-batch branch ignores ``tol``
-        and stops when ``abs(slope) <= 3 * SE``: the local trend is no longer
-        resolved above its batch-noise uncertainty. Both branches use a linear
-        trend fitted to up to 150 raw lower bounds (at least 40) and its HAC
-        standard error, after ``min_iter``. Neither local rule depends on the
-        remaining iteration budget or excludes a later improvement. If the
-        sample count is too small for mini-batching, the full-batch rule applies.
+        iteration. Full-batch EM stops when the absolute change between
+        consecutive lower bounds is below tol. Mini-batch EM requires
+        abs(slope) + 3 * OLS SE < tol after min_iter. Zero disables early stopping.
+        Mini-batch training
+        sizes a fixed drift_window_ from the first batch's weighted likelihood
+        noise, targeting a predicted slope SE of at most tol / 6. A window
+        larger than max_iter cannot establish convergence. Neither test
+        bounds future gains.
 
     reg_covar : float, default=1e-6
         Non-negative regularization added to the diagonal of covariance.
@@ -601,7 +601,7 @@ class GaussianMixture(BaseMixture):
         The number of EM iterations to perform.
 
     min_iter : int, default=50
-        Minimum number of EM iterations before early stopping is allowed.
+        Minimum iterations before mini-batch stopping. Ignored in full-batch mode.
         ``max_iter`` remains the hard iteration limit.
 
     n_init : int, default=1

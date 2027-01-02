@@ -240,7 +240,7 @@ extern "C" int run_regression() {
     try {
         int checked = 0;
         for(int knots : {2, 3, 4, 8, 30}) {
-            std::vector<double> grid(knots), x(1500), y(1500);
+            std::vector<double> grid(knots), x(knots==30 ? 8193 : 1500), y(x.size());
             grid[0] = -2.;
             for(int i=1; i<knots; i++) grid[i] = grid[i-1] + .1 + std::exp(.8*std::sin(i));
             for(size_t i=0; i<x.size(); i++) {
@@ -256,6 +256,23 @@ extern "C" int run_regression() {
                         weights[i] = mode==2 && i%7==0 ? 0. : .5+std::fmod(i*.3127,1.);
                 }
                 math::SplineApprox fitter(grid, x, weights);
+                if(mode==2 && knots==30) {
+                    // One full tile and a one-particle tail, with an inactive channel.
+                    std::vector<double> rounded(y);
+                    for(double& value: rounded) value = static_cast<float>(value);
+                    const auto fits = math::SplineApprox::fitBlocks(grid, x, weights, 16.,
+                        [&](size_t start, size_t count, math::SplineApprox::SampleBlock& tile) {
+                            tile.resize(3);
+                            tile[0].assign(rounded.begin()+start, rounded.begin()+start+count);
+                            tile[2] = tile[0];
+                            for(float& value: tile[2]) value = -value;
+                        });
+                    if(fits.size()!=3 || !fits[1].empty() || fits[0]!=fitter.fit(rounded, 16.))
+                        throw std::runtime_error("block projection mismatch");
+                    for(double& value: rounded) value = -value;
+                    if(fits[2]!=fitter.fit(rounded, 16.))
+                        throw std::runtime_error("second block channel mismatch");
+                }
                 // Fitting must not depend on the lifetime or subsequent content of source knots/coordinates.
                 std::unique_ptr<math::SplineApprox> detached;
                 {

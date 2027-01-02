@@ -88,9 +88,10 @@ def _mass_percentile(self, field: str, percent: float, weight: str = 'mass',
     if len(arr) == 0:
         return np.nan
     sort_idx = np.argsort(arr)
-    cum_mass = np.cumsum(np.asarray(self[weight], dtype=np.float64)[sort_idx])
+    cum_mass = np.asarray(self[weight])[sort_idx].astype(np.float64, copy=False)
+    np.cumsum(cum_mass, out=cum_mass)
     idx = np.searchsorted(cum_mass, cum_mass[-1] * percent)
-    return SimArray(arr[sort_idx][idx], units=self[field].units)
+    return SimArray(arr[sort_idx[idx]], units=self[field].units)
 
 
 def _r(self, weight='mass', percent=0.50):

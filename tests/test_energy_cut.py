@@ -57,7 +57,7 @@ def _component_parameters(params):
 
 
 def test_resolvable_components_return_the_fitted_crossing():
-    """sep >= d_min: the returned cut is the fitted component-density crossing."""
+    """Well-separated components: the returned cut is the fitted component-density crossing."""
     rng = np.random.default_rng(7)
     energies = np.concatenate([
         rng.normal(-0.80, 0.06, 800),
@@ -77,15 +77,16 @@ def test_resolvable_components_return_the_fitted_crossing():
             - (1.0 - w1) * util._skew_t_pdf(x, m2, s2, a2, nu2)
         )
 
-    lo, hi = min(mode1, mode2), max(mode1, mode2)
-    assert difference(lo) * difference(hi) <= 0, "components must cross between modes"
+    lo = max(util._skew_t_centers(m1, s1, a1, nu1))
+    hi = min(util._skew_t_centers(m2, s2, a2, nu2))
+    assert difference(lo) * difference(hi) <= 0, "components must cross between center ranges"
     expected = float(brentq(difference, lo, hi))
 
     assert np.isclose(cut, expected, rtol=0.0, atol=1e-9)
 
 
-def test_unresolvable_components_fall_back_to_get_ecut():
-    """sep < d_min: indistinguishable components, so get_Ecut decides."""
+def test_overlapping_components_keep_fitted_cut():
+    """Low separation must not replace the fitted cut with a histogram valley."""
     rng = np.random.default_rng(11)
     energies = np.concatenate([
         rng.normal(-0.60, 0.12, 800),
@@ -97,9 +98,20 @@ def test_unresolvable_components_fall_back_to_get_ecut():
 
     assert separation < 1.0, "overlapping synthetic components are unresolvable"
 
-    expected = util.get_Ecut(energies, masses, M_bin=100, m_bin=25, Mmin=0.1)
-    assert expected is not None and expected != 0.0
-    assert cut == float(expected)
+    w1, nu1, nu2, mode1, mode2, m1, s1, a1, m2, s2, a2 = _component_parameters(params)
+
+    def difference(x):
+        return (
+            w1 * util._skew_t_pdf(x, m1, s1, a1, nu1)
+            - (1.0 - w1) * util._skew_t_pdf(x, m2, s2, a2, nu2)
+        )
+
+    lo = max(util._skew_t_centers(m1, s1, a1, nu1))
+    hi = min(util._skew_t_centers(m2, s2, a2, nu2))
+    assert difference(lo) > 0 > difference(hi)
+    expected = brentq(difference, lo, hi)
+    assert np.isclose(cut, expected, rtol=0, atol=1e-9)
+    assert np.isclose(util.get_Ecut_skewt(energies, masses), expected, rtol=0, atol=1e-9)
 
 
 def _two_peak_sample():
@@ -147,10 +159,10 @@ def test_fit_uses_binned_scott_kde_and_scaled_trf(monkeypatch):
     assert kwargs['loss'] == 'linear'
     assert kwargs['max_nfev'] == 600
     start = captured['start']
-    np.testing.assert_allclose(kwargs['x_scale'],
-                               [1, start[2], start[2], 1, start[4],
-                                start[6], start[6], 1, start[8]])
+    assert kwargs['x_scale'] == 'jac'
     lower, upper = kwargs['bounds']
+    assert lower[1] == lower[5] == energies.min()
+    assert upper[1] == upper[5] == energies.max()
     assert np.all(start >= lower) and np.all(start <= upper)
 
 
@@ -801,3 +813,73 @@ if __name__ == "__main__":
     rc = pytest.main([__file__, "-v", "--tb=short"])
     visualize()
     sys.exit(rc)
+
+
+def test_multistart_keeps_best_success_after_individual_failures(monkeypatch):
+    starts = []
+
+    def solve(fun, x0, **kwargs):
+        starts.append(x0.copy())
+        idx = len(starts)
+        if idx == 1:
+            raise ValueError("bad start")
+        return SimpleNamespace(success=idx != 2, x=x0, fun=fun(x0),
+                               cost=float(idx), message="test")
+
+    monkeypatch.setattr(util, 'least_squares', solve)
+    params, _, _ = util._fit_skew_t_with_params(_two_peak_sample())
+    assert len(starts) == 4
+    np.testing.assert_allclose(params, util._order_skew_t_params(starts[2]))
+
+
+@pytest.mark.parametrize("alpha,nu", [(-5., 2.), (0., 10.), (5., 50.)])
+def test_skew_t_median_by_integration(alpha, nu):
+    from scipy.integrate import quad
+    median = util._skew_t_median(-.7, .1, alpha, nu)
+    pdf = lambda x: util._skew_t_pdf(x, -.7, .1, alpha, nu)
+    left = quad(pdf, -np.inf, median)[0]
+    right = quad(pdf, median, np.inf)[0]
+    assert left == pytest.approx(right, abs=1e-8)
+
+
+def test_no_midpoint_when_medians_have_same_dominant_component():
+    assert util._skew_t_crossing([.99, -.7, .2, 0, .1, -.6, .2, 0, .1]) is None
+
+
+def test_invalid_skew_t_crossings_trigger_recovery(monkeypatch):
+    roots = []
+    crossing = util._skew_t_crossing
+
+    def reject_first_four(params):
+        roots.append(params)
+        return None if len(roots) <= 4 else crossing(params)
+
+    monkeypatch.setattr(util, '_skew_t_crossing', reject_first_four)
+    params, cut, _ = util._fit_skew_t_with_params(_two_peak_sample())
+    assert len(roots) > 4
+    assert cut == pytest.approx(crossing(params))
+
+
+def test_tail_penalty_favors_outer_component_on_weakly_bound_side(monkeypatch):
+    solver = util.least_squares
+    def inspect(fun, x0, **kwargs):
+        inner = [-.8, .06, 0, .1]
+        outer = [-.35, .08, 0, .1]
+        ordered = fun([.5, *inner, *outer])
+        reversed_ = fun([.5, *outer, *inner])
+        np.testing.assert_allclose(ordered[:-10], reversed_[:-10])
+        assert np.linalg.norm(ordered[-10:]) < np.linalg.norm(reversed_[-10:])
+        return solver(fun, x0, **kwargs)
+
+    monkeypatch.setattr(util, 'least_squares', inspect)
+    util._fit_skew_t_with_params(_two_peak_sample())
+
+
+@pytest.mark.parametrize("alpha", [-4., 4.])
+def test_crossing_rejects_overlap_despite_separated_medians(alpha):
+    # Mirrored components cross at -0.5. The means (positive skew)
+    # or modes (negative skew) extend past that crossing.
+    m = -.5 - (.1 if alpha > 0 else -.06)
+    assert util._skew_t_median(m, .1, alpha, 2.) < -.5
+    assert max(util._skew_t_centers(m, .1, alpha, 2.)) > -.5
+    assert util._skew_t_crossing([.5, m, .1, alpha, .5, -1-m, .1, -alpha, .5]) is None

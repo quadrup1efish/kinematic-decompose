@@ -43,21 +43,30 @@ def normalize_array(v):
     """强制固定 dtype：浮点 → float32，整数 → int64"""
     v = np.asarray(v)
     if np.issubdtype(v.dtype, np.floating):
-        return v.astype(np.float32)
+        return v.astype(np.float32, copy=False)
     if np.issubdtype(v.dtype, np.integer):
-        return v.astype(np.int64)
+        return v.astype(np.int64, copy=False)
     return v
 
 
 def _write_dataset(group, name, value):
-    value = normalize_array(value)
+    source = np.asarray(value)
+    dtype = normalize_array(np.empty(0, dtype=source.dtype)).dtype
     if name in group:
         dataset = group[name]
-        if dataset.shape == value.shape and dataset.dtype == value.dtype:
-            dataset[...] = value
-            return
-        del group[name]
-    group.create_dataset(name, data=value)
+        if dataset.shape != source.shape or dataset.dtype != dtype:
+            del group[name]
+    if name not in group:
+        dataset = group.create_dataset(name, shape=source.shape, dtype=dtype)
+    # Limit conversion and non-contiguous staging to about 4 MiB per write.
+    if source.ndim == 0:
+        dataset[()] = normalize_array(source)
+        return
+    row_bytes = max(source.dtype.itemsize, dtype.itemsize) * int(np.prod(source.shape[1:]))
+    rows = max(1, (4 << 20) // max(1, row_bytes))
+    for start in range(0, len(source), rows):
+        sl = slice(start, start + rows)
+        dataset[sl] = np.ascontiguousarray(source[sl], dtype=dtype)
 
 
 def write_snapshot_data(snap_grp, structure_dict):

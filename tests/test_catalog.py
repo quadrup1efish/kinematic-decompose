@@ -349,3 +349,115 @@ def test_batch_routes_full_and_trace(monkeypatch, tmp_path):
     assert catalog.batch_compute('mock', [(13, 7), (17, 8), (12, 7)],
                                  tmp_path / 'batch.h5') == (2, 0, 0)
     assert calls == [(13, 7), 'full', (17, 8), 'trace']
+
+
+def test_chunked_catalog_write(tmp_path):
+    values = np.arange(1200000, dtype=np.float64).reshape(-1, 2)[::-1]
+    with h5py.File(tmp_path / 'blocks.h5', 'w') as f:
+        for data in (values, values[::-1], values[:0], np.int32(5)):
+            _storage._write_dataset(f, 'x', data)
+            expected = _storage.normalize_array(data)
+            assert f['x'].dtype == expected.dtype
+            np.testing.assert_array_equal(f['x'][()], expected)
+
+
+def test_aperture_properties_match_individual_properties(monkeypatch):
+    import pynbody
+    from pynbody.array import SimArray
+    from kinematic_decompose.PyTNG import extension
+
+    rng = np.random.default_rng(13)
+    sim = pynbody.new(star=128, dm=20)
+    sim['pos'] = SimArray(rng.normal(size=(len(sim), 3)), 'kpc')
+    sim['vel'] = SimArray(rng.normal(size=(len(sim), 3)), 'km s^-1')
+    sim['mass'] = SimArray(rng.uniform(.1, 2., len(sim)), 'Msol')
+    obj = sim.star[np.arange(0, 128, 2)]
+    calls = []
+    original = extension._mass_percentile
+
+    def counted(obj, field, *args, **kwargs):
+        calls.append(field)
+        return original(obj, field, *args, **kwargs)
+
+    monkeypatch.setattr(extension, '_mass_percentile', counted)
+    actual = _decomposition._aperture_properties(obj)
+    assert calls == ['r', 'R']
+    for key, value in actual.items():
+        expected = getattr(obj, key)
+        np.testing.assert_array_equal(np.asarray(value), np.asarray(expected))
+        assert getattr(value, 'units', None) == getattr(expected, 'units', None), key
+
+
+def test_grouped_medians_share_four_sorts_and_match_component_properties(monkeypatch):
+    import pynbody
+    from pynbody.array import SimArray
+
+    rng = np.random.default_rng(177)
+    sim = pynbody.new(star=256)
+    sim['pos'] = SimArray(rng.normal(size=(len(sim), 3)), 'kpc')
+    sim['mass'] = SimArray(rng.uniform(.1, 2., len(sim)), 'Msol')
+    sim['tform'] = SimArray(rng.integers(1, 10, len(sim)).astype(float), 'Gyr')
+    sim['label'] = rng.choice([-1, 0, 1, 2, 3, 7], len(sim))
+    expected = {name: {field: getattr(getattr(sim, name), field)
+                       for field in ('r50', 'R50', 'z50', 't50')}
+                for name in ('star', 'disk', 'spheroid', 'bulge', 'halo', 'colddisk', 'warmdisk')}
+    calls = []
+    argsort = np.argsort
+
+    def counted(values):
+        calls.append(len(values))
+        return argsort(values)
+
+    monkeypatch.setattr(np, 'argsort', counted)
+    actual = _decomposition._grouped_medians(sim.star)
+    assert calls == [len(sim)] * 4
+    assert actual['counter_rotating_disk'] == {}
+    for name, fields in expected.items():
+        for field, value in fields.items():
+            assert actual[name][field] == value
+            assert actual[name][field].units == value.units
+
+
+@pytest.mark.parametrize('wide_mass_range', [False, True])
+def test_float32_medians_match_full_sort(wide_mass_range):
+    import pynbody
+    from pynbody.array import SimArray
+
+    rng = np.random.default_rng(52)
+    sim = pynbody.new(star=4096)
+    pos = rng.normal(size=(len(sim), 3))
+    pos[0] *= 1e6
+    sim['pos'] = SimArray(pos, 'kpc')
+    mass = rng.uniform(.5, 2., len(sim)).astype(np.float32)
+    if wide_mass_range:
+        mass[0] = 1.e-20
+    sim['mass'] = SimArray(mass, 'Msol')
+    sim['tform'] = SimArray(rng.integers(0, 5, len(sim)).astype(float), 'Gyr')
+    sim['label'] = rng.integers(-1, 5, len(sim))
+    actual = _decomposition._grouped_medians(sim.star)
+    for name, fields in actual.items():
+        obj = getattr(sim, name)
+        for key in ('r50', 'R50', 'z50', 't50'):
+            expected = getattr(obj, key)
+            assert fields[key] == expected
+            assert fields[key].units == expected.units
+
+
+def test_stellar_fields_match_indexed_subsnap():
+    import pynbody
+    from pynbody.array import SimArray
+
+    rng = np.random.default_rng(221)
+    sim = pynbody.new(star=512, dm=20)
+    sim['pos'] = SimArray(rng.normal(size=(len(sim), 3)), 'kpc')
+    sim['vel'] = SimArray(rng.normal(size=(len(sim), 3)), 'km s^-1')
+    sim['mass'] = SimArray(rng.uniform(.1, 2., len(sim)), 'Msol')
+    sim.s['label'] = rng.integers(-1, 5, len(sim.s))
+    for name in (*_decomposition._SHAPE_LABELS, 'disk', 'spheroid'):
+        index = _decomposition._component_index(np.asarray(sim.s['label']), name)
+        fields = _decomposition._StellarFields(sim.s, index)
+        obj = getattr(sim, name)
+        for key in ('mass', 'krot', 'beta', 'AM', 'Mass_frac'):
+            value, expected = getattr(fields, key), getattr(obj, key)
+            np.testing.assert_array_equal(value, expected)
+            assert getattr(value, 'units', None) == getattr(expected, 'units', None)

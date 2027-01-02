@@ -9,18 +9,16 @@ from kinematic_decompose.potential import Potential, setUnits
 # Keep the project unit convention unchanged from the former Agama backend.
 setUnits(length=1, mass=1, velocity=1)
 
-# Multipole components for the galaxy potential model: (family, symmetry,
-# lmax). Retain fast spherical DM and axisymmetric gas approximations;
-# stellar non-axisymmetry is included through lmax=mmax=4. Circular references
-# use the azimuthally averaged midplane field, not one preferred direction.
+# Keep the full angular structure through order four for each family.
+# Only the circular reference uses an azimuthal average.
 _GALAXY_POTENTIAL_COMPONENTS = [
-    ('dm',  's', 0),
-    ('gas', 'a', 4),
+    ('dm',  'n', 4),
+    ('gas', 'n', 4),
     ('s',   'n', 4),
 ]
 
 # TNG publishes collisionless softenings as Plummer-equivalent lengths.  The
-# cubic-spline kernel used by the patched Agama source is Newtonian at
+# cubic-spline kernel used by our multipole solver is Newtonian at
 # h = 2.8 * epsilon_Plummer.
 _KERNEL_SUPPORT_PER_PLUMMER_EQUIVALENT = 2.8
 
@@ -55,7 +53,7 @@ def _azimuthally_averaged_midplane(potential, radii, azimuth_samples=8):
 
 def create_multipole_potential(
     positions: np.ndarray,
-    masses: np.ndarray,
+    masses: np.ndarray | float,
     softening: float | None = None,
     symmetry: str = 'a',
     rmin: float | None = None,
@@ -66,20 +64,20 @@ def create_multipole_potential(
     filename: str|None = None
 ) -> Potential:
     """
-    Compute gravitational potential field using Agama's multipole expansion.
+    Compute gravitational potential field using the project's custom multipole solver.
     
     This function creates a multipole expansion potential from particle data,
     suitable for spherical or axisymmetric systems.
     
     Args:
         positions: Particle positions array of shape (N, 3) [required]
-        masses: Particle masses array of shape (N,) [required]
+        masses: Scalar mass or particle masses of shape (N,) [required]
         softening: Cubic-spline kernel support radius [kpc]. If None, use
-            Agama's original point-particle source.
+            the point-particle source.
         symmetry: Symmetry type: 's' (spherical), 'a' (axisymmetric), 
                  or 'n' (none) (default: 'a')
         rmin: Innermost radial grid node. If omitted, softened particles use
-            Agama's automatic choice (equivalent to 0), while point particles
+            the solver's automatic choice (equivalent to 0), while point particles
             retain the legacy 1e-2 default.
         lmax: Maximum angular order of expansion (default: 4)
         gridsizeR: Number of radial grid points (default: 40)
@@ -109,7 +107,7 @@ def create_multipole_potential(
         >>> force = pot.force(1.0, 0.0, 0.0)
     """
     # Input validation
-    if len(positions) != len(masses):
+    if np.ndim(masses) and len(positions) != len(masses):
         raise ValueError(f"positions ({len(positions)}) and masses ({len(masses)}) must have same length")
     
     if positions.shape[1] != 3:
@@ -142,7 +140,7 @@ def create_multipole_potential(
     return pot
 
 def construct_galaxy_potential_model(galaxy, *, stellar_symmetry='n'):
-    """Build the s/a/n, order-4, grid-30 model; 'a' restores the old stellar model."""
+    """Build the order-4, grid-30 model. stellar_symmetry overrides only stars."""
     eps = galaxy.properties.get('eps', 0.39)
     kernel_support = _KERNEL_SUPPORT_PER_PLUMMER_EQUIVALENT * eps
 
@@ -153,10 +151,7 @@ def construct_galaxy_potential_model(galaxy, *, stellar_symmetry='n'):
             symmetry = stellar_symmetry
         pos = getattr(galaxy, name)['pos']
         if name == 'dm':
-            mass = np.broadcast_to(
-                np.asarray(galaxy.properties['mDM'], dtype=pos.dtype),
-                len(pos)
-            )
+            mass = np.asarray(galaxy.properties['mDM'], dtype=pos.dtype).item()
         else:
             mass = getattr(galaxy, name)['mass']
 
@@ -230,18 +225,31 @@ def calculate_kinematic_param(
         'gas': galaxy.g,
         'dm': galaxy.dm,
     }.get(partType, galaxy)
-    particle_data['phi'] = SimArray(
-        potential.potential(particle_data['pos']),
-        units=units.km**2 / units.s**2
-    )
-    
+    positions = particle_data['pos']
+    # Native evaluation uses doubles. Bound the input conversion workspace.
+    block_size = 65536
+    if len(positions) <= block_size:
+        phi = potential.potential(positions)
+    else:
+        phi = np.empty(len(positions), dtype=np.float64)
+        for start in range(0, len(positions), block_size):
+            sl = slice(start, start + block_size)
+            phi[sl] = potential.potential(positions[sl])
+    particle_data['phi'] = SimArray(phi, units=units.km**2 / units.s**2)
+    del phi
+
     # 3. Prepare radial grid for circular orbits
     particle_radii = galaxy['r'].view(np.ndarray)
-    positive_radii = particle_radii[particle_radii > 0]
-    if len(positive_radii) == 0:
+    min_radius = np.inf
+    for start in range(0, len(particle_radii), block_size):
+        block = particle_radii[start:start + block_size]
+        positive = block[block > 0]
+        if positive.size:
+            min_radius = min(min_radius, positive.min())
+    if min_radius == np.inf:
         raise ValueError("No particles with positive radius; cannot build circular-orbit grid.")
     
-    r_min = 0.9 * np.min(positive_radii)
+    r_min = 0.9 * min_radius
     r_max = 1.1 * np.max(particle_radii)
     
     r_bins = np.logspace(np.log10(r_min), np.log10(r_max), 100)

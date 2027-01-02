@@ -346,7 +346,7 @@ def test_invalid_reference_radii_rejected(radii):
         solver._azimuthally_averaged_midplane(FourierPotential(), radii)
 
 
-def test_default_component_contract_and_legacy_override(monkeypatch):
+def test_default_component_contract_and_stellar_only_override(monkeypatch):
     family = {'pos': np.ones((12, 3)), 'mass': np.ones(12)}
     galaxy = SimpleNamespace(dm=family, gas=family, s=family,
                              properties={'eps': 0.1, 'mDM': 2.0}, R_vir=10.0)
@@ -355,12 +355,12 @@ def test_default_component_contract_and_legacy_override(monkeypatch):
                         lambda *args, **kwargs: calls.append(kwargs) or object())
     monkeypatch.setattr(solver, 'Potential', lambda *parts: parts)
     solver.construct_galaxy_potential_model(galaxy)
-    assert [v['symmetry'] for v in calls] == ['s', 'a', 'n']
-    assert [v['lmax'] for v in calls] == [0, 4, 4]
+    assert [v['symmetry'] for v in calls] == ['n', 'n', 'n']
+    assert [v['lmax'] for v in calls] == [4, 4, 4]
     assert all(v['gridsizeR'] == 30 for v in calls)
     calls.clear()
     solver.construct_galaxy_potential_model(galaxy, stellar_symmetry='a')
-    assert [v['symmetry'] for v in calls] == ['s', 'a', 'a']
+    assert [v['symmetry'] for v in calls] == ['n', 'n', 'a']
 
 
 def test_particle_potentials_remain_unaveraged():

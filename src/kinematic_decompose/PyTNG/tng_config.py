@@ -308,9 +308,17 @@ def enforce_dtype(sim, dtype=PARTICLE_DTYPE):
     arrays = getattr(sim, '_arrays', None)
     if arrays is None:
         return changed
-    for name, arr in list(arrays.items()):
+    # Preserve pynbody component views when converting the parent vector.
+    components = {'pos': ('x', 'y', 'z'), 'vel': ('vx', 'vy', 'vz')}
+    for name in list(arrays):
+        arr = arrays[name]
         # ParticleIDs can exceed the exact integer range of a float.
         if arr.dtype.kind == 'f' and arr.dtype != dtype:
-            arrays[name] = SimArray(arr.astype(dtype), units=arr.units, sim=sim)
+            converted = arr.astype(dtype)
+            converted.sim = sim
+            arrays[name] = converted
+            for axis, key in enumerate(components.get(name, ())):
+                if key in arrays and np.shares_memory(arrays[key], arr):
+                    arrays[key] = converted[:, axis]
             changed.append(name)
     return changed

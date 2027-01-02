@@ -72,3 +72,46 @@ def test_assembly_windows_cover_full_trace_and_final_frame(monkeypatch, tmp_path
         assert g['bulge/cumsum_ex_situ'][slots[99]] == 6
     assert sorted(accum['sf_all']) == all_i
     assert sorted(accum['ex_all']) == all_e
+
+
+def test_membership_handles_repeated_and_large_particle_ids():
+    ids = np.array([2**63 + 1, 0, 12, 12, 2**63, 9], dtype=np.uint64)
+    contains = ev._membership(ids)
+    np.testing.assert_array_equal(contains([]), np.zeros(len(ids), dtype=bool))
+    pool = np.array([12, 2**63, 12, 7], dtype=np.uint64)
+    np.testing.assert_array_equal(contains(pool), [False, False, True, True, True, False])
+
+
+def test_label_evolution_preserves_birth_pools_across_migration():
+    names = ('star', 'bulge', 'halo', 'colddisk', 'warmdisk', 'counter_rotating_disk')
+    evo = ev.init_evolution_arrays(names, 2)
+    accum = ev.init_accumulators()
+    stars = dict(iord=np.array([9, 5, 2, 1], dtype=np.uint64),
+                 mass=np.array([3., 5., 7., 11.]), GFM_InitialMass=np.array([4., 6., 8., 12.]),
+                 label=np.array([0, 1, 0, 4]), tform=np.ones(4), jzojc=np.array([.9, .6, .95, -.9]))
+    galaxy = SimpleNamespace(star=stars)
+    ev.record_step(evo, galaxy, accum, 0, names, [9, 5, 1, 9], [2], 0, snapnum_to_age=float)
+    stars.update(label=np.array([1, 3, 2, 4]), jzojc=np.ones(4))
+    ev.record_step(evo, galaxy, accum, 1, names, [], [], 2, snapnum_to_age=float,
+                   faceon_eta=np.array([.7, .2, .1, -.9]))
+    assert evo['star']['cumsum_sf'][1] == 22
+    assert evo['warmdisk']['cumsum_sf'][1] == 4
+    assert evo['counter_rotating_disk']['cumsum_sf'][1] == 0
+    assert evo['warmdisk']['from_colddisk'][1] == 3
+    assert evo['halo']['from_warmdisk'][1] == 5
+    assert evo['bulge']['from_disk'][1] == 7
+    assert evo['bulge']['cumsum_ex_situ'][1] == 7
+    assert evo['halo']['cumsum_sf'][1] == 0
+
+
+def test_current_selection_extends_history_with_id_semantics():
+    for ids in ([9, 4, 7, 1], [9, 4, 4, 1]):
+        ids = np.asarray(ids, dtype=np.uint64)
+        pool = ev.init_accumulators()['sf_disk']
+        pool.extend([9, 12])
+        contains = ev._membership(ids)
+        for selected in ([False, True, False, False], [False, False, False, True]):
+            expected = [*pool, *ids[selected]]
+            result = contains(pool, add=np.array(selected))
+            assert list(pool) == expected
+            np.testing.assert_array_equal(result, np.isin(ids, np.asarray(expected, dtype=np.uint64)))

@@ -315,3 +315,55 @@ def test_automatic_center_still_uses_pynbody_wrap(monkeypatch):
 
     assert calls["wrap"] is True
     assert calls["with_velocity"] is False
+
+
+def test_particle_component_views_and_block_rotation():
+    from kinematic_decompose.PyTNG.tng_config import enforce_dtype
+    snap = pynbody.new(star=262145, dm=2)
+    if "vel" not in snap:
+        snap._create_array("vel", 3, dtype=np.float64)
+    enforce_dtype(snap)
+    for vec, keys in [('pos', ('x', 'y', 'z')), ('vel', ('vx', 'vy', 'vz'))]:
+        for i, key in enumerate(keys):
+            assert np.shares_memory(snap[vec][:, i], snap[key])
+            snap[key][:] = i + 1
+    rot = np.array([[0., -1., 0.], [1., 0., 0.], [0., 0., 1.]])
+    with snapshot_loader._BlockRotation(snap, rot):
+        np.testing.assert_array_equal(snap['x'], -2)
+        np.testing.assert_array_equal(snap['vy'], 1)
+    np.testing.assert_array_equal(snap['x'], 1)
+
+
+def test_faceon_circularity_reference_survives_rotation_back():
+    from types import SimpleNamespace
+
+    galaxy = pynbody.new(star=64)
+    t = np.arange(64) * np.pi / 32
+    c, s = np.cos(t), np.sin(t)
+    galaxy['pos'] = np.column_stack((c, .6*s, .8*s))
+    galaxy['vel'] = np.column_stack((-s, .6*c, .8*c))
+    galaxy['mass'] = np.ones(64)
+    galaxy.s['jc'] = np.ones(64)
+    snap = SimpleNamespace(container=galaxy)
+    with Snapshot.faceon(snap, range=(0, 2), as_context=True):
+        eta = np.asarray(galaxy.s['jzojc'])
+        expected = eta.copy()
+        np.testing.assert_allclose(eta, 1, atol=1e-6)
+
+    np.testing.assert_allclose(galaxy.s['jzojc'], .6, atol=1e-6)
+    np.testing.assert_array_equal(eta, expected)
+    np.testing.assert_allclose(galaxy.s.AM, [0, -51.2, 38.4], atol=1e-5)
+
+
+def test_block_rotation_invalidates_family_velocity_dependents():
+    snap = pynbody.new(star=12, dm=1)
+    if 'vel' in snap:
+        del snap['vel']
+    snap.s['vel'] = np.ones((12, 3))
+    snap.s['phi'] = np.ones(12)
+    np.testing.assert_allclose(snap.s['e'], 2.5)
+    rot = np.array([[0., -1., 0.], [1., 0., 0.], [0., 0., 1.]])
+    with snapshot_loader._BlockRotation(snap, rot):
+        np.testing.assert_allclose(snap.s['vx'], -1)
+        np.testing.assert_allclose(snap.s['e'], 2.5)
+    np.testing.assert_allclose(snap.s['vx'], 1)

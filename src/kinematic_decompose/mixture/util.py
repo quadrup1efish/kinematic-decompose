@@ -2,8 +2,7 @@
 
 Energy cuts
     get_Ecut_skewt   two-component skew-t crossing (pipeline default)
-    get_Ecut         FindMin histogram-valley estimate; also the fallback used
-                     when the skew-t components are unresolvable
+    get_Ecut         FindMin histogram-valley estimate
     FindMin, RefineMin   valley locator and refinement, used by get_Ecut
 
 Decomposition helpers
@@ -19,11 +18,11 @@ Small helpers
 import warnings
 
 import numpy as np
+from ._base import _PREDICT_BLOCK, _sample_labels
 from scipy.ndimage import gaussian_filter1d
 from scipy.optimize import brentq, least_squares
 from scipy.signal import argrelmax
-from scipy.special import gamma, ndtri
-from scipy.stats import t as student_t
+from scipy.special import gamma, ndtri, stdtr
 
 MAX_RADIUS = 10  # kpc, radial extent of the reference potential grid
 
@@ -232,7 +231,7 @@ def _skew_t_pdf(x, m, s, a, nu):
     z = (x - m) / s
     t_pdf = _t_pdf_c(nu) * (1.0 + z * z / nu) ** (-0.5 * (nu + 1.0))
     argument = a * z * np.sqrt((nu + 1.0) / (nu + z * z))
-    return 2.0 * t_pdf * student_t.cdf(argument, nu + 1.0) / s
+    return 2.0 * t_pdf * stdtr(nu + 1.0, argument) / s
 
 
 def _skew_t_mode(m, s, a, nu):
@@ -394,26 +393,57 @@ def _refine_skew_t_init(init, xc, density, split, de, lower, upper):
     return np.clip(init, lower, upper)
 
 
-def _fit_skew_t_with_params(eb, masses=None, d_min=1.0, *, distribution=None):
+# Integrate the skew-t CDF correction over the angle arctan(alpha).
+_MED_NODES, _MED_WEIGHTS = np.polynomial.legendre.leggauss(32)
+
+
+def _skew_t_median(m, s, alpha, nu):
+    """Median of the untruncated Azzalini skew-t via angular quadrature."""
+    half = 0.5 * np.arctan(alpha)
+    scale = nu * np.cos(half * (_MED_NODES + 1)) ** 2
+
+    def centered_cdf(z):
+        correction = np.dot(_MED_WEIGHTS, (1 + z*z / scale) ** (-0.5 * nu))
+        return stdtr(nu, z) - half * correction / np.pi - 0.5
+
+    return m + s * brentq(centered_cdf, -3., 3.)
+
+
+def _skew_t_centers(m, s, alpha, nu):
+    """Mode, mean and median of the untruncated component (fit uses 2 <= nu <= 50)."""
+    delta = alpha / np.hypot(1., alpha)
+    mean = m + s * delta * np.sqrt(nu / np.pi) * gamma((nu - 1) / 2) / gamma(nu / 2)
+    return _skew_t_mode(m, s, alpha, nu), mean, _skew_t_median(m, s, alpha, nu)
+
+
+def _skew_t_crossing(params):
+    """Bracket the inner-to-outer density crossing between both sets of centers."""
+    w, m, s, a, v, n, t, b, u = params
+    left = max(_skew_t_centers(m, s, a, 1/v))
+    right = min(_skew_t_centers(n, t, b, 1/u))
+
+    def difference(x):
+        return (w * _skew_t_pdf(x, m, s, a, 1/v)
+                - (1-w) * _skew_t_pdf(x, n, t, b, 1/u))
+
+    if left < right and difference(left) >= 0 >= difference(right):
+        return brentq(difference, left, right)
+    return None
+
+
+def _fit_skew_t_with_params(eb, masses=None, d_min=1.0, *, distribution=None, n_starts=4):
     """Fit two skew-t components and return ``(params, cut, separation)``.
 
     The unweighted density approximates a Gaussian KDE with the standard Scott
     bandwidth by fine-grid linear binning and Gaussian convolution, evaluated
     on 20--100 FD histogram-bin centres and normalised on that grid. Raw counts
     provide the existing Poisson residual weights. Fit
-    with bounded, parameter-scaled TRF least squares; there are no spline or
-    peak-shape constraints.
+    with bounded TRF and a soft outer-component tail penalty. Only accept
+    a density crossing between the mode, mean and median ranges of the two components.
+    Extra random starts are used for recovery if no structured start works.
 
-    ``cut`` is the fitted component-density crossing (between the two component
-    modes; the midpoint of the modes when the densities do not cross there).
-
-    The one substitution rule is distinguishability: when the fitted components
-    are unresolvable, i.e. the Ashman separation index of their modes is below
-    ``d_min`` (``sep < 1`` means the peak separation does not exceed the
-    combined component width), the fit carries no usable internal boundary and
-    ``cut`` is the ``get_Ecut`` histogram-valley estimate for the same sample.
-    ``separation`` is always the fitted separation index, so callers can tell
-    the two cases apart (``separation < d_min``). Returns ``(None, None, None)``
+    Separation is diagnostic only. The legacy d_min argument is ignored.
+    Returns (None, None, None)
     when the sample is unusable or the optimisation fails to converge. A failed
     optimiser is warned about and never silently replaced by its initial guess.
     """
@@ -454,100 +484,77 @@ def _fit_skew_t_with_params(eb, masses=None, d_min=1.0, *, distribution=None):
     init = _init_skew_t_params(xc, h_sm, m_E, M_E, de, eb=e, masses=masses, h0=h0)
     init = np.array(list(init[:4]) + [0.1] + list(init[4:]) + [0.1], float)
 
-    # Component locations stay on either side of the FindMin valley; the valley
-    # itself is only a bound (it can no longer be returned as the cut).
-    fm_split = None
-    try:
-        m_arr = masses if masses is not None else np.ones(len(e))
-        candidate = get_Ecut(e, m_arr)
-        if candidate is not None and candidate != 0.0 and m_E < candidate < M_E:
-            fm_split = float(candidate)
-    except Exception:
-        pass
+    # FindMin only informs the initial guess. Both locations span the sample.
+    span = M_E - m_E
+    lower = np.array([0., m_E, de, -5., .02, m_E, de, -5., .02])
+    upper = np.array([1., M_E, span / 2, 5., .5, M_E, span / 2, 5., .5])
+    split = (init[1] + init[5]) / 2
+    refined = _refine_skew_t_init(init, xc, h_sm, split, de, lower, upper)
 
-    lower = np.array([0.0, m_E, de, -5.0, 0.02, m_E, de, -5.0, 0.02])
-    upper = np.array([1.0, M_E, 0.5 * (M_E - m_E), 5.0, 0.5,
-                      M_E, 0.5 * (M_E - m_E), 5.0, 0.5])
-    q05 = float(np.quantile(e, 0.05))
-    q95 = float(np.quantile(e, 0.95))
-    if fm_split is not None:
-        lower[1], upper[1] = q05, fm_split
-        lower[5], upper[5] = fm_split, q95
-    else:
-        m1_init, m2_init = float(init[1]), float(init[5])
-        split = 0.5 * (m1_init + m2_init) if m2_init > m1_init else 0.5 * (m_E + M_E)
-        lower[1], upper[1] = q05, split
-        lower[5], upper[5] = split, q95
+    # Scale the structured starts to each sample, covering a narrow inner peak
+    # and a broad asymmetric tail. Random starts use a local reproducible RNG.
+    def seed(weight, x1, width1, skew1, x2, width2, skew2):
+        return [weight, m_E + x1 * span, width1 * span, skew1, .02,
+                m_E + x2 * span, width2 * span, skew2, .02]
 
-    if np.any(lower >= upper):
-        return None, None, None
-    init = _refine_skew_t_init(init, xc, h_sm, upper[1], de, lower, upper)
-    x_scale = np.array([1.0, init[2], init[2], 1.0, init[4],
-                        init[6], init[6], 1.0, init[8]])
+    starts = [refined, seed(.75, .13, .10, 0., .34, .15, 2.),
+              seed(.43, 0., .11, 5., .14, .23, 5.), init,
+              seed(.15, .015, .033, .75, .05, .25, 5.)]
+    starts.extend(np.random.default_rng(42).uniform(lower, upper, (11, 9)))
 
-    # Normalisation of the fit quality: one-component skew-t reference.
-    med_e = float(np.median(e))
-    std_e = max(de, float(e.std(ddof=1)))
-    p_single = [1.0, med_e, std_e, 0.0, 0.1, med_e, std_e, 0.0, 0.1]
-    chi2_0 = float(np.sum(((h_sm - _two_skew_t(xc, p_single)) / sig) ** 2))
-    chi2_0 = max(chi2_0, np.finfo(float).eps)
+    # Upper decile by energy, evaluated at empirical quantiles. Penalize
+    # shortfalls below 80% outer responsibility. Normalize to one unit of
+    # mean squared standardized density error for a 0.5 shortfall.
+    tail = np.quantile(e, np.linspace(.905, .995, 10))
+    grid = np.concatenate((xc, tail))
+    penalty_scale = 2 * np.sqrt(len(xc) / len(tail))
 
     def residual(params):
-        return (h_sm - _two_skew_t(xc, params)) / (sig * np.sqrt(chi2_0))
+        w, m, s, a, v, n, t, b, u = params
+        inner = w * _skew_t_pdf(grid, m, s, a, 1/v)
+        outer = (1-w) * _skew_t_pdf(grid, n, t, b, 1/u)
+        total = inner + outer
+        posterior = outer[len(xc):] / np.maximum(total[len(xc):], 1e-300)
+        return np.concatenate(((h_sm - total[:len(xc)]) / sig,
+                               penalty_scale * np.maximum(.8 - posterior, 0.)))
 
-    try:
-        result = least_squares(
-            residual, init, method="trf", bounds=(lower, upper), x_scale=x_scale,
-            jac="2-point", loss="linear", max_nfev=600,
-            ftol=1e-5, xtol=1e-5, gtol=1e-5,
-        )
-    except (ValueError, FloatingPointError, np.linalg.LinAlgError) as exc:
-        warnings.warn(f"Skew-t fit failed: {exc}", RuntimeWarning, stacklevel=2)
-        return None, None, None
-    if not result.success or not np.all(np.isfinite(result.x)) or not np.all(np.isfinite(result.fun)):
-        warnings.warn(f"Skew-t fit did not converge: {result.message}",
+    best = None
+    failure = "no finite solution"
+    for index, start in enumerate(starts):
+        if index >= n_starts and best is not None:
+            break
+        try:
+            fit = least_squares(
+                residual, np.clip(start, lower, upper), method="trf",
+                bounds=(lower, upper), x_scale="jac", jac="2-point",
+                loss="linear", max_nfev=600,
+            )
+        except (ValueError, FloatingPointError, np.linalg.LinAlgError) as exc:
+            failure = str(exc)
+            continue
+        if not fit.success or not np.isfinite(fit.x).all() or not np.isfinite(fit.fun).all():
+            failure = fit.message
+            continue
+        if np.isfinite(fit.cost) and (best is None or fit.cost < best.cost):
+            root = _skew_t_crossing(fit.x)
+            if root is not None and m_E < root < M_E:
+                best, cut = fit, root
+            else:
+                failure = "no valid crossing between component center ranges"
+    if best is None:
+        warnings.warn(f"Skew-t fit did not converge: {failure}",
                       RuntimeWarning, stacklevel=2)
         return None, None, None
-    params = _order_skew_t_params(result.x)
-
-    w1, m1, s1, a1, inv_nu1, m2, s2, a2, inv_nu2 = params
-    nu1 = 1.0 / max(inv_nu1, 1e-6)
-    nu2 = 1.0 / max(inv_nu2, 1e-6)
-    mode1 = _skew_t_mode(m1, s1, a1, nu1)
-    mode2 = _skew_t_mode(m2, s2, a2, nu2)
-    cut = 0.5 * (mode1 + mode2)
-
-    def difference(x):
-        return (
-            w1 * _skew_t_pdf(x, m1, s1, a1, nu1)
-            - (1.0 - w1) * _skew_t_pdf(x, m2, s2, a2, nu2)
-        )
-
-    # The cut is where the two component densities cross, inside the modes.
-    try:
-        lower_root, upper_root = min(mode1, mode2), max(mode1, mode2)
-        if difference(lower_root) * difference(upper_root) <= 0:
-            cut = float(brentq(difference, lower_root, upper_root))
-    except Exception:
-        pass
-
+    params = best.x.copy()
     separation = _skew_t_separation_index(params)
-    if separation < d_min:
-        # Unresolvable components: this fit has no internal boundary to report,
-        # so use the histogram-valley estimator on the same sample.
-        m_arr = masses if masses is not None else np.ones(len(e))
-        fallback = get_Ecut(e, m_arr, M_bin=100, m_bin=25, Mmin=0.1)
-        if fallback is not None and fallback != 0.0:
-            return params, float(fallback), separation
     return params, cut, separation
 
 
 def get_Ecut_skewt(eb, masses=None, d_min=1.0, *, distribution=None):
     """Return an ecut estimated from a two-component skew-t fit.
 
-    The returned value is the fitted component-density crossing, unless the two
-    fitted components are unresolvable (Ashman separation index below ``d_min``),
-    in which case it is the ``get_Ecut`` histogram-valley estimate. Returns
+    Require a crossing from max(inner mode, mean, median) to min(outer mode, mean, median).
+    No midpoint substitution. The legacy d_min argument is ignored. Returns
     ``None`` when the sample is unusable or optimisation fails to converge, so
     the caller can apply its normal fallback. Optimisation failure emits a warning.
     """
@@ -640,26 +647,6 @@ def decompose(X, galaxy, model, eoemin_cut, jzojc_cut, predict_method='soft',
     dim = model.means_.shape[1]
     Xd = X[:, :dim]
     need_probabilities = store_probabilities or require_bulge_halo
-    _, log_resp = model._estimate_log_prob_resp(Xd)
-
-    if predict_method == 'hard' and not need_probabilities:
-        labels = np.argmax(log_resp, axis=1)
-        del log_resp
-        prob = None
-    else:
-        # One full-data E-step shared by the labels and the probabilities
-        # (soft_predict + predict_proba used to run one each).
-        resp = np.exp(log_resp)  # = predict_proba(Xd)
-        prob = resp if need_probabilities else None
-        if predict_method == 'soft':
-            rng = np.random.default_rng(42)  # matches soft_predict's fixed seed
-            probs = resp / resp.sum(axis=1, keepdims=True)
-            cum_probs = np.cumsum(probs, axis=1)
-            rand_vals = rng.random(probs.shape[0])
-            labels = (cum_probs >= rand_vals[:, np.newaxis]).argmax(axis=1)
-        else:
-            labels = np.argmax(log_resp, axis=1)  # argmax(log_resp) == argmax(weighted log prob)
-
     means = model.means_
     # Class of each component, from its (e, eps) centroid.
     component_class = np.empty(len(means), dtype=np.int64)
@@ -675,16 +662,28 @@ def decompose(X, galaxy, model, eoemin_cut, jzojc_cut, predict_method='soft',
         else:
             component_class[i] = 3  # halo
 
-    galaxy.s['label'] = component_class[labels]
+    labels = np.empty(len(Xd), dtype=np.int64)
     if need_probabilities:
-        new_prob = np.zeros((len(prob), 5), dtype=np.float32)
-        for old_idx, new_idx in enumerate(component_class):
-            new_prob[:, new_idx] += prob[:, old_idx]
+        new_prob = np.zeros((len(Xd), 5), dtype=np.float32)
+    rng = np.random.default_rng(42) if predict_method == 'soft' else None
+    for start in range(0, len(Xd), _PREDICT_BLOCK):
+        sl = slice(start, start + _PREDICT_BLOCK)
+        _, log_resp = model._estimate_log_prob_resp(Xd[sl])
+        if need_probabilities or rng is not None:
+            resp = np.exp(log_resp)
+        components = _sample_labels(resp, rng) if rng is not None else log_resp.argmax(axis=1)
+        labels[sl] = component_class[components]
+        if need_probabilities:
+            for old_idx, new_idx in enumerate(component_class):
+                new_prob[sl, new_idx] += resp[:, old_idx]
+
+    galaxy.s['label'] = labels
+    if need_probabilities:
         galaxy.s['prob'] = new_prob
 
-    bulge_count = np.sum(galaxy.s['label'] == 2)
-    halo_count = np.sum(galaxy.s['label'] == 3)
     if require_bulge_halo:
+        bulge_count = np.count_nonzero(labels == 2)
+        halo_count = np.count_nonzero(labels == 3)
         original_labels = galaxy.s['label'].copy()
         # Guarantee at least one bulge and one halo particle, taking them from
         # the wrong side of the ecut (and from the JEHistogram spheroid when the

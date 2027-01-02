@@ -48,3 +48,45 @@ New files have one summary table, `/catalog`, keyed by `(snapNum, subfindID)`. I
 Full entries retain `potential_ini`, GMM parameters, and `eoemin_distribution/fit_density` with scalar `first_center` and `bin_width` attributes. No per-star ID or label arrays are stored. Assembly increments use `(previous_snapshot, current_snapshot]` (the first window starts at bucket 0), with separate windows for total and component SFHs. SFHs still bin by stellar formation time, not by the assembly bucket. The rightmost SFH edge covers the cosmic age at snapshot 99; interior bin edges are unchanged. Use a fresh output to recompute histories written with the old right-exclusive windows. Full recomputations rebuild potentials. If the skew-t estimator returns `None`, the catalog uses the legacy 1 kpc potential-based cut (sampled on the softening-limited radius grid) and records `_ecut_method=potential_1kpc_fallback`.
 
 The library writes the existing HDF5 directly and is not crash-atomic; use one writer and a separate output path for validation. Mocked integration tests do not establish numerical agreement on real TNG galaxies. Thread limits and target-file parsing belong in the calling research script, not import-time library code.
+
+## Single-frame memory benchmark
+
+Run each command in a fresh process from the repository root with the current native extension built. The argument order for `--counts` is gas, dark matter, stars.
+
+```sh
+python scripts/profile_catalog_memory.py ~/sims.TNG/TNG50-1/output 307486
+python scripts/profile_catalog_memory.py ~/sims.TNG/TNG50-1/output 307486 --counts 35070000 65380000 17285000
+python scripts/profile_catalog_memory.py ~/sims.TNG/TNG50-1/output 307486 --counts 46605414 74085375 17285000
+```
+
+The benchmark runs the snapshot-99 catalog worker with evolution enabled and writes to a temporary HDF5 file. It alternates stellar IDs between two synthetic assembly buckets. With explicit counts it repeats each family's data and offsets the copied IDs. These runs measure memory only. They exclude real merger-tree reconstruction, earlier-frame history, optional CGM diagnostics and concurrent workers. Repeated values can change compressibility, sorting costs and the fitted mixture.
+
+The last line reports the process RSS high-water mark and per-stage samples in bytes. Stage pairs contain RSS and macOS physical footprint (zero in the second field on Linux). Sampling is nominally every 20 ms and can miss short peaks, particularly during native code holding the GIL. The 10 GB watchdog uses decimal GB and checks sampled values only. A scheduler or cgroup can account for additional memory such as file cache.
+
+The larger stress case combines independent particle-count maxima. Among 5,688,113 TNG50-1 snapshot-99 catalog entries, the subset with stellar SubhaloMassType below 1e12 solar masses had maxima of 46,605,414 gas cells, 74,085,375 DM particles and 14,193,408 PartType4 entries. The stress test uses 17,285,000 PartType4 entries to reach approximately 1.011e12 solar masses with the repeated source. These maxima describe this snapshot only.
+
+Historical Apple Silicon measurements before the switch to unrestricted order-4 harmonics, in decimal GB. The RSS column uses the process high-water mark. The footprint column uses the largest 20 ms sample. Memory compression and other activity can cause RSS to decrease with larger inputs.
+
+| Input | Peak RSS | Peak footprint | Time to commit (s) |
+|---|---:|---:|---:|
+| Original particles | 2.59 | 0.95 | 64 |
+| Repeated, 117.735 million | 7.51 | 7.86 | 256 |
+| Repeated, 137.976 million | 6.32 | 8.65 | 243 |
+
+For the largest case the sampled footprints were 4.58 GB for gravity, 6.93 GB for kinematics, 8.65 GB for GMM and classification, 8.54 GB for structure measurement including frame restoration, and 7.16 GB for evolution. The separate write interval was shorter than the sampling interval. The runs completed with numerical warnings involving divisions and empty slices. The measurements do not validate the physical outputs of the synthetic samples.
+
+### Unrestricted order-4 benchmark
+
+The current model uses symmetry `n` and order 4 for all three families. The table reports one local Apple Silicon run per configuration with a single catalog worker. Times are in seconds from startup to the commit stage, with separate durations for building the potential and computing kinematics. RSS is the process high-water mark. A separate process sampled physical footprint every 20 ms to capture allocations during native calls. Both memory columns use decimal GB. The historical in-process samples above may have missed peaks.
+
+| Particles (millions) | Model | Evaluation threads | Gravity | Kinematics | To commit | Peak RSS | Peak footprint |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 11.675 original | n4 | 1 | 2.92 | 5.54 | 20.72 | 2.27 | 0.92 |
+| 117.735 repeated | n4 | 1 | 28.56 | 19.30 | 87.45 | 7.43 | 7.65 |
+| 137.976 repeated | old s0/a4/n4 | 1 | 14.37 | 9.21 | 63.95 | 7.35 | 9.62 |
+| 137.976 repeated | n4 before streaming | 1 | 57.87 | 19.81 | 122.72 | 8.05 | unavailable |
+| 137.976 repeated | n4 | 1 | 34.04 | 19.47 | 93.92 | 7.44 | 8.73 |
+| 137.976 repeated | n4, parallel evaluation only | 4 | 33.83 | 6.61 | 80.94 | 7.54 | 8.73 |
+| 137.976 repeated | n4, parallel harmonics and evaluation | 4 | 22.73 | 6.63 | 72.18 | 7.13 | 8.73 |
+
+To opt into four native threads, call `from kinematic_decompose import potential` and then `potential.set_num_threads(4)` in the worker before decomposition. The original four-thread measurement above parallelized only evaluation. The current implementation also parallelizes particle harmonics when explicitly enabled. The default remains one thread. Allow for concurrent workers when allocating cores and memory. The runs emitted mixture convergence and numerical warnings. These figures measure resource use only.

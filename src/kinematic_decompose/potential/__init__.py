@@ -21,19 +21,17 @@ def getUnits():
 
 
 def set_num_threads(num_threads: int = 1) -> None:
-    """Set the number of threads used to evaluate a potential on many points.
+    """Limit native particle harmonic construction and array evaluation.
 
-    Points are evaluated independently, so potential, force and density queries
-    return identical values for any thread count -- only wall time changes.
-    The default is 1 (single-threaded); arrays shorter than 4096 points always
-    stay on one thread. Construction of a potential is always single-threaded,
-    so a built potential is reproducible bit for bit.
+    The default is one, independent of core count and environment variables.
+    Call explicitly with a larger value to allow parallel work. Spline sums
+    remain in particle order. Call without arguments to restore serial mode.
     """
     _potential.set_num_threads(int(num_threads))
 
 
 def get_num_threads() -> int:
-    """Return the thread count currently used for array evaluation."""
+    """Return the native potential thread limit."""
     return _potential.num_threads()
 
 
@@ -65,7 +63,7 @@ class Potential:
             if kwargs:
                 raise TypeError(f"Unsupported Potential arguments: {', '.join(sorted(kwargs))}")
             self._native = _potential.multipole(
-                np.asarray(positions, dtype=float), np.asarray(masses, dtype=float),
+                np.asarray(positions), np.asarray(masses),
                 softening, symmetry, lmax, mmax, grid_size, rmin, rmax,
             )
 
